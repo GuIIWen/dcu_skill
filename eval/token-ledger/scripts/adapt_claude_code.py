@@ -6,12 +6,15 @@ import sys
 from pathlib import Path
 
 
-def records(path, rel, run_id, trial_id):
-    """Return (ledger records, unparsable line count) for one transcript."""
+def records(path, rel, run_id, trial_id, owner):
+    """Return (ledger records, unparsable lines, copied lines) for one transcript.
+
+    owner maps message.id to the file that first recorded it; resumed/forked sessions copy old
+    messages into a new file with a new sessionId, and those copies are skipped, not counted twice."""
     subagent_file = "subagents" in Path(rel).parts[:-1]
     first = {}  # message.id -> (seq, context_reset)
     reset_pending = False
-    bad = 0
+    bad = copies = 0
     out = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for lineno, line in enumerate(f, 1):
@@ -36,6 +39,9 @@ def records(path, rel, run_id, trial_id):
                 continue
             if m.get("model") == "<synthetic>":
                 continue
+            if owner.setdefault(m["id"], rel) != rel:
+                copies += 1
+                continue
             if m["id"] not in first:
                 first[m["id"]] = (len(first), reset_pending)
                 reset_pending = False
@@ -51,7 +57,21 @@ def records(path, rel, run_id, trial_id):
                             usage=usage if isinstance(usage, dict) else None,
                             source={"path": rel, "locator": "line:%d" % lineno},
                             seq=seq, context_reset=reset))
-    return out, bad
+    return out, bad, copies
+
+
+def span(path):
+    """(first, last) timestamp in a transcript; copies keep old timestamps, so the original sorts first."""
+    ts = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                t = json.loads(line).get("timestamp")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(t, str):
+                ts.append(t)
+    return (min(ts), max(ts)) if ts else ("", "")
 
 
 def main():
@@ -71,18 +91,20 @@ def main():
             run_id = args.run_id or root.name
         else:
             raise OSError("not found: %s" % root)
-        rows, bad = [], 0
+        files.sort(key=lambda f: span(f[0]) + (f[1],))
+        rows, bad, copies, owner = [], 0, 0, {}
         for path, rel, trial_id in files:
-            r, b = records(path, rel, run_id, trial_id)
+            r, b, c = records(path, rel, run_id, trial_id, owner)
             rows += r
             bad += b
+            copies += c
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text("".join(json.dumps(r, ensure_ascii=False)+"\n" for r in rows), encoding="utf-8")
     except OSError as exc:
         print("adapt error: "+str(exc), file=sys.stderr)
         return 2
-    print("adapt_claude_code: %d files, %d records, %d unparsable lines skipped" % (len(files), len(rows), bad),
-          file=sys.stderr)
+    print("adapt_claude_code: %d files, %d records, %d unparsable lines skipped, %d copied lines skipped"
+          % (len(files), len(rows), bad, copies), file=sys.stderr)
     return 0
 
 

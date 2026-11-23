@@ -133,6 +133,25 @@ class PipelineTest(unittest.TestCase):
         keys = [k for k in EXPECTED if not k.startswith("sessions_")]
         self.assertEqual({k: got[k] for k in keys}, {k: old[k] for k in keys})
 
+    def test_resumed_session_copies_counted_once(self):
+        job = make_job(self.dir)
+        t1, t2, t3 = "2026-11-19T09:57:20.337Z", "2026-11-19T09:58:00.000Z", "2026-11-19T10:30:00.000Z"
+        proj = job / "t3" / "agent" / "sessions" / "projects" / "p"
+        write_jsonl(proj / "z_orig.jsonl", [asst("f1", usage(5, 0, 1000), "orig", timestamp=t1),
+                                            asst("f2", usage(10, 1000, 300), "orig", timestamp=t2)])
+        # resume copies history into a new file with a new sessionId; it sorts first by path, last by time
+        write_jsonl(proj / "a_fork.jsonl", [asst("f1", usage(5, 0, 1000), "fork", timestamp=t1),
+                                            asst("f2", usage(10, 1000, 300), "fork", timestamp=t2),
+                                            asst("f3", usage(20, 0, 2000), "fork", timestamp=t3)])
+        records, out, got = self.pipeline(job)
+        rows = [json.loads(l) for l in records.read_text(encoding="utf-8").splitlines()]
+        owners = {(r["request_id"], r["session_id"]) for r in rows if r["trial_id"] == "t3"}
+        self.assertEqual(owners, {("f1", "orig"), ("f2", "orig"), ("f3", "fork")})
+        reqs = [json.loads(l) for l in (out / "requests.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sum(r["request_id"].startswith("f") for r in reqs), 3)
+        self.assertEqual(got["calls"], EXPECTED["calls"] + 3)
+        self.assertEqual(got["input_total"], EXPECTED["input_total"] + 1005 + 1310 + 2020)
+
     def test_missing_cache_read_is_incomplete_not_zero(self):
         job = make_job(self.dir, m2_usage={"input_tokens": 50, "cache_creation_input_tokens": 200,
                                            "output_tokens": 10})

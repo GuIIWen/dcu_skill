@@ -12,7 +12,7 @@
 
 可选：seq（非负整数，请求在会话内首次出现的顺序）、context_reset（bool，该请求前上下文被重置，如 compaction）。字段存在时校验类型；同一去重键的各条 revision 必须一致，否则报错。两者原样带到 `requests.jsonl`，缺省时不输出。前缀缺口分解（`scripts/prefix_gap.py`）依赖 seq，并把 context_reset 为真的请求按会话首次调用处理。
 
-`scripts/adapt_claude_code.py` 把 Claude Code 会话 transcript 转成本格式：`python scripts/adapt_claude_code.py <root> [--run-id ID] --out records.jsonl`。trial_id 取 root 下第一级目录名，run_id 默认取 root 目录名；request_id=message.id，同一 message.id 的多行按行号作为 revision；seq 为该 message.id 在本文件首次出现的序号，compact_boundary 之后的第一个请求 context_reset=true。局限：CC 重试会产生新的 message.id，attempt_id 固定为 "1"，无法把重试关联到同一逻辑请求。
+`scripts/adapt_claude_code.py` 把 Claude Code 会话 transcript 转成本格式：`python scripts/adapt_claude_code.py <root> [--run-id ID] --out records.jsonl`。trial_id 取 root 下第一级目录名，run_id 默认取 root 目录名；request_id=message.id，同一 message.id 的多行按行号作为 revision；seq 为该 message.id 在本文件首次出现的序号，compact_boundary 之后的第一个请求 context_reset=true。恢复或分叉会话会把旧消息连同原 message.id、usage 和时间戳复制进新文件并换新 sessionId；适配器按文件时间先后认定原件，副本跳过并在 stderr 报告条数，不重复计数；分叉会话的第一个新请求按首次调用计。局限：CC 重试会产生新的 message.id，attempt_id 固定为 "1"，无法把重试关联到同一逻辑请求。
 
 去重键包含 run/trial/session/request/attempt。attempt_id 代表真实模型调用尝试，同请求重试不能合并；同一调用复制到另一文件时保留相同键。revision 表示源事件顺序，不是输入文件遍历顺序。重复 revision 的内容若冲突，脚本报错。末尾 usage 为空时保留最近非空快照；多个非空快照以最高 revision 的完整快照为准，不逐字段取最大或累加。缺少字段的增量必须由适配器依据源语义先合并。
 
