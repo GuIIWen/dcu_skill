@@ -1,4 +1,0 @@
-interface:
-  display_name: "精度问题定性与定位"
-  short_description: "从一条异常样本判断证据能支持什么，按需重放并定位计算问题"
-  default_prompt: "用 $precision-triage 看这条异常，告诉我是否复现、已有证据支持什么，以及下一步最值得查什么。"
