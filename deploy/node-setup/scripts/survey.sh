@@ -1,6 +1,6 @@
 #!/bin/bash
 # 只读勘察：不改磁盘、不改配置、不装东西。输出 KEY=VALUE 行和 "## 小节"，供 node-setup skill 判断。
-# 用法：经任意连接方式在节点上执行，如 ssh <host> 'bash -s' < survey.sh，或上传后 bash survey.sh。
+# 用法：经任意连接方式在节点上执行，如 ssh <host> 'bash -s' < scripts/survey.sh，或上传后 bash scripts/survey.sh。
 export LC_ALL=C
 . /etc/os-release 2>/dev/null
 echo "OS=${PRETTY_NAME:-unknown}"

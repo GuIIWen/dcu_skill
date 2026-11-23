@@ -1,0 +1,9 @@
+# 复制到工作目录后，将 <MODEL_NAME> 替换为实际 --model 中 openai/ 后的模型名（两者必须一致，aider 才会加载本文件）
+# 如后端使用其他思考开关字段，请按实际推理服务调整 extra_body；不需要时删掉 extra_body 段
+- name: openai/<MODEL_NAME>
+  extra_params:
+    timeout: 600
+    max_retries: 0
+    extra_body:
+      chat_template_kwargs:
+        thinking: true

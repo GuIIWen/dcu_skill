@@ -1,6 +1,6 @@
 #!/bin/bash
 # 后台安装海光 DCU 驱动 (.run)。装驱动要几分钟到十几分钟（含 VBIOS 烧录），所以用 nohup 放后台，立刻返回，之后轮询日志。
-# 用法：RUN_FILE=/data0/songj/rock-6.3.31-V1.5.6.run bash install_driver.sh
+# 用法：RUN_FILE=/path/to/rock-<version>.run bash scripts/install_driver.sh
 #   RUN_FILE  必填，驱动 .run 的绝对路径（来自用户给的文件，不猜）
 #   WORK_DIR  可选，日志和中间脚本放哪，默认 .run 所在目录
 # 幂等：同一个 .run 已有日志且含 EXIT_CODE_DRIVER=0 则不重复装；已有同名进程在跑则不重复起。

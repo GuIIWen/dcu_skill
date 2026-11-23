@@ -1,7 +1,7 @@
 #!/bin/bash
-# 自动挂载两块新盘到 /data0 和 /data1（ext4, GPT, 自动 fstab）。
+# 自动挂载新盘（ext4, GPT, 自动 fstab）。
 # 拒绝碰有任何签名、分区或挂载的盘。幂等：已挂载且 fstab 匹配则跳过。
-# 用法：PAIRS="nvme0n1:/data0 nvme1n1:/data1" bash setup_mount.sh（盘名和挂载点取自 survey 并经用户确认）
+# 用法：PAIRS="nvme0n1:/data0 nvme1n1:/data1" bash scripts/setup_mount.sh（盘名和挂载点取自 survey 并经用户确认）
 set -e
 # PAIRS 形如 "nvme0n1:/data0 nvme1n1:/data1"，必须由调用方根据 survey 结果和用户确认给出，不设默认值
 pairs="${PAIRS:?set PAIRS, e.g. PAIRS=\"nvme0n1:/data0 nvme1n1:/data1\"}"

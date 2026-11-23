@@ -10,7 +10,7 @@ Hygon DCU 节点部署、推理排障和实验评测的 agent skill 集合（Cla
 | [`inference/sglang-pd-deploy/`](inference/sglang-pd-deploy) | `sglang-pd-deploy` | 在节点上部署 sglang PD 分离推理服务（xPyD + mooncake + sglang_router） |
 | [`inference/precision-triage/`](inference/precision-triage) | `precision-triage` | 精度问题定性、固定输入重放与路径核验，含 DCU/NV、版本和参数分支对照 |
 | [`inference/prefix-cache-probe/`](inference/prefix-cache-probe) | `prefix-cache-probe` | 在 OpenAI 兼容端点上探测前缀缓存行为，支持多端点对照 |
-| [`eval/aider-benchmark/`](eval/aider-benchmark) | `aider-benchmark` | 在容器里安装并运行 aider polyglot benchmark，对接 OpenAI 兼容的 sglang 服务；含参数配置、结果汇总、重复循环的单请求复现 |
+| [`eval/aider-benchmark/`](eval/aider-benchmark) | `aider-benchmark` | 在容器里安装并运行 aider polyglot benchmark，对接任意 OpenAI 兼容推理服务；含参数模板、结果汇总、重复循环的单请求复现 |
 | [`eval/swe-bench-run/`](eval/swe-bench-run) | `swe-bench-run` | SWE-bench Pro V2 / Harbor 环境准备、镜像站映射与批量下载、agent/网关组合、测试运行与验收 |
 | [`eval/experiment-manifest/`](eval/experiment-manifest) | `experiment-manifest` | 记录本轮实际运行条件、证据位置和对照限制 |
 | [`eval/regression-evidence/`](eval/regression-evidence) | `regression-evidence` | 核验目标路径触发和断言证据，区分通过、失败与不可判定 |
@@ -21,7 +21,7 @@ Hygon DCU 节点部署、推理排障和实验评测的 agent skill 集合（Cla
 ## 前置依赖
 
 - PD 部署、node-setup、aider-benchmark：提供能执行目标命令、上传文件、读取日志和退出码的连接适配器，不要求安装特定 MCP。连接凭据由适配器管理。选用 remote-linux MCP 时，其安装见 remote-mcp 仓库的 `remote-linux-mcp` skill。
-- prefix-cache-probe、token-ledger 脚本：Python >= 3.8，只用标准库。
+- prefix-cache-probe、token-ledger、aider-benchmark 辅助脚本：Python >= 3.8，只用标准库。
 - 节点初始化和推理部署：Ubuntu + 海光 DCU + docker CE。
 - SWE-bench：使用现有 SSH/远端连接；执行节点的 Python、Docker/Modal 和 Harbor 要求见 [环境准备](eval/swe-bench-run/references/harbor-setup.md)，评测执行节点不要求有 DCU。
 - `inference/sglang-pd-deploy/scripts/render.py` 需要本机 Python >= 3.11，可使用已有虚拟环境。
@@ -41,28 +41,31 @@ for skill_path in deploy/* inference/* eval/*; do
 done
 ```
 
-升级前备份已有同名包。旧版 PD 包根目录的 `render.py`、`deploy.example.toml`、`deepep-config.json` 已迁到 `scripts/` 和 `assets/`；新文件复制完整后再移除这三个旧文件。若以前装在 `~/.codex/skills`，选定一个 Codex 安装位置并迁移或更新，避免同名包保留不同版本。
+升级前备份已有同名包。旧版包中已迁移的路径（`sglang-pd-deploy` 根目录的 `render.py` / `deploy.example.toml` / `deepep-config.json`、`node-setup` 根目录的 `*.sh`、`aider-benchmark` 的 `configs/` 与 `repro/`）现均统一到 `scripts/` 和 `assets/`；新文件复制完整后再清理旧路径残留。若以前装在 `~/.codex/skills`，选定一个 Codex 安装位置并迁移或更新，避免同名包保留不同版本。
 
 之后直接用自然语言触发，例如“初始化这台新节点”“按 deploy.toml 部署 sglang 1P1D”。
 
 ## deploy/node-setup（node-setup）：节点初始化
 
-流程：`survey.sh` 勘察 → 挂盘 → 装 docker → 装 DCU 驱动 → 收尾（重启前需确认）。
+流程：`scripts/survey.sh` 勘察 → 挂盘 → 装 docker → 装 DCU 驱动 → 收尾（重启前需确认）。
 
 | 文件 | 说明 |
 |---|---|
-| `SKILL.md` | 流程与规则 |
-| `survey.sh` | 只读勘察：空白盘、sudo、docker、驱动、网络 |
-| `setup_mount.sh` | 格式化并挂载空白盘到 `/data0` `/data1`（UUID + `nofail`，备份 fstab） |
-| `install_docker.sh` | 安装 docker，合并写 `daemon.json`，改 data-root，关闭 containerd-snapshotter |
-| `install_driver.sh` | 安装海光 DCU 驱动（`.run` 文件，后台运行，日志轮询） |
+| `deploy/node-setup/SKILL.md` | 流程与规则 |
+| `deploy/node-setup/scripts/survey.sh` | 只读勘察：空白盘、sudo、docker、驱动、网络 |
+| `deploy/node-setup/scripts/setup_mount.sh` | 格式化并挂载空白盘（UUID + `nofail`，备份 fstab） |
+| `deploy/node-setup/scripts/install_docker.sh` | 安装 docker，合并写 `daemon.json`，改 data-root，关闭 containerd-snapshotter |
+| `deploy/node-setup/scripts/install_driver.sh` | 安装海光 DCU 驱动（`.run` 文件，后台运行，日志轮询） |
+| `deploy/node-setup/agents/openai.yaml` | skill 展示信息与调用提示 |
 
 要点：
 
 - 先勘察后动手；脚本幂等，重复运行安全。
 - 分区、格式化、改 fstab、装驱动（含 VBIOS 烧录）、重启都需要用户明确确认。
-- 盘名、挂载点、data-root、驱动版本都只是默认参考，以 survey 结果和用户指示为准。内网仓库通过 `REGISTRY` 显式提供；省略或为空时不新增仓库，已有配置保留。
+- 盘名、挂载点、data-root、驱动版本都只是参考，以 survey 结果和用户指示为准。内网仓库通过 `REGISTRY` 显式提供；省略或为空时不新增仓库，已有配置保留。
 - 局限：仅覆盖 Ubuntu + 海光 DCU + docker CE；部分分支（真实空白盘、ABORT 路径）未在真机验证，详见 `deploy/node-setup/SKILL.md`。
+
+离线测试可在 skill 目录运行 `python -B -m unittest discover -s scripts/tests -v`（覆盖脚本语法、`daemon.json` 合并逻辑与脱敏检查）。
 
 ## inference/sglang-pd-deploy（sglang-pd-deploy）：sglang PD 分离部署
 
@@ -122,21 +125,24 @@ python inference/sglang-pd-deploy/scripts/render.py deploy.toml      # 生成 pl
 | 文件 | 说明 |
 |---|---|
 | `eval/aider-benchmark/SKILL.md` | 流程与规则 |
-| `eval/aider-benchmark/references/params.md` | 参数配置详解：benchmark 命令行、yml、超时与重试、temperature、服务端 reasoning profile 与 MTP 参数、实测基线 |
-| `eval/aider-benchmark/scripts/install_toolchains.sh` | 容器内装 go / rust / java / cmake 并预置 gradle 8.7（换国内源，幂等） |
+| `eval/aider-benchmark/references/params.md` | 通用参数配置：benchmark 命令行、YAML 模板、三层超时与重试、temperature、`litellm` 价格表 |
+| `eval/aider-benchmark/references/case-notes.md` | DeepSeek-V4 + SGLang 0.5.18 历史观测与本地改动记录（非通用默认值） |
+| `eval/aider-benchmark/scripts/install_toolchains.sh` | 容器内装 go / rust / java / cmake 并预置 gradle 8.7（幂等，镜像源按需通过环境变量覆盖） |
 | `eval/aider-benchmark/scripts/run_container.sh` | 用 `aider_run` 镜像起容器，带齐挂载和内存限制 |
 | `eval/aider-benchmark/scripts/summarize_results.py` | 汇总结果目录，可两次运行逐题对照；口径与官方 `--stats` 一致 |
-| `eval/aider-benchmark/scripts/single_req.py` | 单个流式请求，记录进度，用于复现重复循环 |
-| `eval/aider-benchmark/configs/` | `think600.yml`（思考开、请求超时 600 秒）、`think600_temp1.yml`（再加 temperature=1） |
-| `eval/aider-benchmark/repro/A_spiral-matrix_lint-fix.json` | 复现重复循环用的真实请求 |
+| `eval/aider-benchmark/scripts/single_req.py` | 单个流式请求，支持 `--preview`、`--model`、`--thinking`、`--api-key-env`，用于复现重复循环 |
+| `eval/aider-benchmark/assets/` | 脱敏的模型设置模板（`model-settings.example.yml`、`model-settings-temp1.example.yml`）与复现请求（`repro-spiral-matrix-lint-fix.json`） |
+| `eval/aider-benchmark/agents/openai.yaml` | skill 展示信息与调用提示 |
 
 要点：
 
-- benchmark 会执行模型生成的代码，只在容器里跑；起任务前确认服务空闲，不动别人的服务和容器。
-- 启动容器必须显式提供 `AIDER_DIR` 和 `OPENAI_API_BASE`，例如 `AIDER_DIR="/data/<用户名>/aider/aider" OPENAI_API_BASE="http://<服务IP>:30000/v1" bash eval/aider-benchmark/scripts/run_container.sh`；节点和个人路径不再作为运行默认值。
+- benchmark 会执行模型生成的代码，只在容器里跑；执行节点不要求本地有 DCU，对接任意 OpenAI 兼容端点即可。起任务前确认服务空闲，不动别人的服务和容器。
+- 启动容器必须显式提供 `AIDER_DIR` 和 `OPENAI_API_BASE`，例如 `AIDER_DIR="/path/to/aider" OPENAI_API_BASE="http://<host>:<port>/v1" bash eval/aider-benchmark/scripts/run_container.sh`；节点、模型和个人路径均不作为默认值。
 - 超时有三层：请求超时（yml `timeout`）、失败后重试几次（`benchmark.py` 的 `LONG_TIMEOUT`）、openai 客户端自带重试（yml `max_retries`），不要混。
 - 统计超时数要数异常名 `litellm.Timeout`，不要数单词 `Timeout`。
 - 局限：只覆盖 aider `5dc9490bb` 的 `benchmark/benchmark.py` 和 polyglot-benchmark；`docker load` 路径、数据集 `gradlew` 的修复命令等没有实测的部分，在 SKILL.md 里逐条标注。
+
+离线测试可在 skill 目录运行 `python -B -m unittest discover -s scripts/tests -v`（使用本地假服务，不访问网络）。
 
 ## eval/swe-bench-run（swe-bench-run）：SWE-bench 测试
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Aider Polyglot 评测"
+  short_description: "在容器内搭建并运行 aider polyglot benchmark，汇总结果并复现单请求思考循环"
+  default_prompt: "使用 $aider-benchmark 先检查目标执行节点的镜像、数据集与接口可达性，再按确认的参数运行评测或汇总结果。"

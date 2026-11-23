@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # 在容器内以 root 运行：安装 polyglot benchmark 需要的非 Python 工具链（go / rust / java / cmake），并预置 gradle 8.7。
-# 基础镜像 ubuntu 22.04（docker.1ms.run/library/buildpack-deps:jammy）。幂等，重复运行安全。
+# 基础镜像：Ubuntu 22.04（例如 buildpack-deps:jammy）。幂等，重复运行安全。
 #
-# 为什么要换源、预置 gradle：腾讯云节点到官方 apt 源约 46 KB/s，到 services.gradle.org 约 12 KB/s，
-# 装完整个工具链要几个小时；换清华源后约 2 MB/s 以上，gradle 从腾讯镜像下载约 20 MB/s。
+# 可选镜像加速环境变量（默认不改 apt 源、默认走官方 gradle 地址）：
+#   UBUNTU_MIRROR   例如 http://mirrors.tuna.tsinghua.edu.cn/ubuntu
+#   GRADLE_ZIP_URL  例如 https://mirrors.cloud.tencent.com/gradle/gradle-8.7-bin.zip
 set -euo pipefail
 
-UBUNTU_MIRROR="${UBUNTU_MIRROR:-http://mirrors.tuna.tsinghua.edu.cn/ubuntu}"
-GRADLE_ZIP_URL="${GRADLE_ZIP_URL:-https://mirrors.cloud.tencent.com/gradle/gradle-8.7-bin.zip}"
+UBUNTU_MIRROR="${UBUNTU_MIRROR:-}"
 # 习题里 gradle/wrapper/gradle-wrapper.properties 写的地址；wrapper 用它的 md5 决定缓存目录名
 WRAPPER_URL="https://services.gradle.org/distributions/gradle-8.7-bin.zip"
+GRADLE_ZIP_URL="${GRADLE_ZIP_URL:-${WRAPPER_URL}}"
 
-if grep -qE 'archive\.ubuntu\.com|security\.ubuntu\.com' /etc/apt/sources.list 2>/dev/null; then
+if [ -n "${UBUNTU_MIRROR}" ] && grep -qE 'archive\.ubuntu\.com|security\.ubuntu\.com' /etc/apt/sources.list 2>/dev/null; then
   cp -n /etc/apt/sources.list /etc/apt/sources.list.bak_orig
-  sed -i "s#http://archive.ubuntu.com/ubuntu#${UBUNTU_MIRROR}#g; s#http://security.ubuntu.com/ubuntu#${UBUNTU_MIRROR}#g" /etc/apt/sources.list
+  sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu#${UBUNTU_MIRROR}#g" /etc/apt/sources.list
 fi
 
 apt-get update

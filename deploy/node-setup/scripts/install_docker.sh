@@ -1,11 +1,13 @@
 #!/bin/bash
 # 自动安装 docker CE，重试 5 次，接受网络波动。配置 data-root 和内网 registry。
 # 幂等：已装且版本 ≥24 则跳过安装，只更新 daemon.json、重启并验证 data-root 和 insecure-registries。
-# 用法：DATA_ROOT=<用户确认的路径> [REGISTRY=host:port ...空格分隔] bash install_docker.sh
+# 用法：DATA_ROOT=<用户确认的路径> [REGISTRY="host:port ..."] bash scripts/install_docker.sh
 # REGISTRY 由用户提供；省略或设为空字符串时不新增仓库（已有配置仍保留）。
+# 可选 DOCKER_INSTALL_URL 覆盖 Docker 安装脚本地址（默认 https://get.docker.com）。
 set -e
 DR=${DATA_ROOT:?set DATA_ROOT, e.g. /data0/docker (confirmed with user)}
 REG=${REGISTRY-}
+INSTALL_URL="${DOCKER_INSTALL_URL:-https://get.docker.com}"
 
 # 幂等判定：docker 已存在且版本 ≥24
 if command -v docker >/dev/null 2>&1; then
@@ -21,10 +23,10 @@ if [ -z "$skip_install" ]; then
   ok=""
   for i in 1 2 3 4 5; do
     rm -f get-docker.sh
-    if curl -fsSL get.docker.com -o get-docker.sh && [ -s get-docker.sh ]; then ok=1; break; fi
+    if curl -fsSL "$INSTALL_URL" -o get-docker.sh && [ -s get-docker.sh ]; then ok=1; break; fi
     echo "download try $i failed"; sleep 3
   done
-  [ -n "$ok" ] || { echo "DOWNLOAD FAILED: get.docker.com unreachable"; exit 10; }
+  [ -n "$ok" ] || { echo "DOWNLOAD FAILED: $INSTALL_URL unreachable"; exit 10; }
   echo "script downloaded: $(wc -c < get-docker.sh) bytes"
   inst=""
   for i in 1 2 3 4 5; do
@@ -33,7 +35,7 @@ if [ -z "$skip_install" ]; then
   done
   [ -n "$inst" ] || { echo "INSTALL FAILED after 5 tries. last lines:"; tail -6 /tmp/docker-install.log; exit 11; }
   echo "docker installed on try $inst: $(sudo docker --version)"
-  sudo usermod -aG docker ${USER:-ubuntu}
+  sudo usermod -aG docker "${USER:-$(id -un)}"
   rm -f /tmp/get-docker.sh
 fi
 
@@ -50,21 +52,29 @@ fi
 
 sudo mkdir -p /etc/docker
 [ -f /etc/docker/daemon.json ] && sudo cp /etc/docker/daemon.json /etc/docker/daemon.json.bak.$(date +%Y%m%d%H%M%S)
-# 合并写入：保留已有的其他键，只设 data-root、features 和默认/指定 registry
+# 合并写入：保留已有的其他键，只设 data-root、features 和显式指定的 registry
 sudo DR="$DR" REG="$REG" python3 - <<'PY'
 import json, os
-p = '/etc/docker/daemon.json'
+p = os.environ.get('DAEMON_JSON_PATH', '/etc/docker/daemon.json')
 try:
-    d = json.load(open(p))
+    with open(p, encoding='utf-8') as f:
+        d = json.load(f)
+    if not isinstance(d, dict):
+        d = {}
 except (FileNotFoundError, ValueError):
     d = {}
 d['data-root'] = os.environ['DR']
-d.setdefault('features', {})['containerd-snapshotter'] = False
+features = d.get('features')
+if not isinstance(features, dict):
+    features = {}
+features['containerd-snapshotter'] = False
+d['features'] = features
 regs = os.environ['REG'].split()
 if regs:
     d['insecure-registries'] = regs
-json.dump(d, open(p, 'w'), indent=2)
-open(p, 'a').write('\n')
+with open(p, 'w', encoding='utf-8') as f:
+    json.dump(d, f, indent=2)
+    f.write('\n')
 PY
 python3 -m json.tool /etc/docker/daemon.json >/dev/null && echo "daemon.json valid"
 sudo systemctl daemon-reload
