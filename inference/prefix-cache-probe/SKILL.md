@@ -16,7 +16,7 @@ description: 在任意 OpenAI 兼容端点上探测前缀缓存行为（重复�
    python scripts/cache_probe.py ...同上... --out results.jsonl --execute
    ```
 
-   URL 是 `/v1` 根。`--page` 按引擎的 page/block 大小设置（sglang 的 page_size，vLLM 的 block_size），默认 256。默认 `--api chat`；`--ignore-eos` 是 sglang/vLLM 扩展参数，只在需要固定生成长度时加。
+   URL 是 `/v1` 根。若被测服务由 `sglang-pd-deploy` 部署，也可直接用 `--from-plan A=/path/to/plan.json`（可选 `|KEY_ENV`）自动读取 `router.url`、`served_model_name` 以及同目录 `params.json` 中的 `page-size`。`--page` 按引擎的 page/block 大小设置（sglang 的 `page_size`，vLLM 的 `block_size`），未指定且无法从 `params.json` 唯一确定时默认 256。默认 `--api chat`；`--ignore-eos` 是 sglang/vLLM 扩展参数，只在需要固定生成长度时加。
 3. 输出每个请求一行（prompt_tokens、cached_tokens、ideal_cached、verdict 等），最后每个端点每个用例一行汇总。verdict：请求失败为 ERROR；cached_tokens 缺失为 UNKNOWN，不当 0；没有理想值为 INFO；`cached >= ideal - page` 为 HIT；大于 0 为 PARTIAL；否则 MISS。mid 用例的理想值按词比例估算，标 `ideal_approx`。有 ERROR 时退出码为 1。
 
 ## 解读

@@ -12,6 +12,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 CASES = ("repeat", "append", "mid", "gen", "session")
 VERDICTS = ("HIT", "PARTIAL", "MISS", "UNKNOWN", "INFO", "ERROR")
@@ -23,6 +24,55 @@ def parse_endpoint(spec):
     if not sep or not name or len(parts) not in (2, 3) or not parts[0] or not parts[1]:
         raise argparse.ArgumentTypeError("expected NAME=URL|MODEL[|KEY_ENV]: " + spec)
     return dict(name=name, url=parts[0].rstrip("/"), model=parts[1], key_env=parts[2] if len(parts) == 3 else "")
+
+
+def parse_plan_endpoint(spec):
+    """Parse [NAME=]PLAN_JSON[|KEY_ENV] from sglang-pd-deploy plan.json."""
+    head, pipe, key_env = spec.rpartition("|")
+    if not pipe:
+        head, key_env = spec, ""
+    name, sep, rest = head.partition("=")
+    if sep and "/" not in name and "\\" not in name:
+        ep_name, plan_str = name.strip(), rest.strip()
+    else:
+        ep_name, plan_str = "", head.strip()
+    if not plan_str:
+        raise argparse.ArgumentTypeError("expected [NAME=]PLAN_JSON[|KEY_ENV]: " + spec)
+    plan_path = Path(plan_str)
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"cannot read plan.json {plan_path}: {exc}") from exc
+    if not isinstance(plan, dict):
+        raise argparse.ArgumentTypeError(f"invalid plan.json object: {plan_path}")
+    router_url = (plan.get("router") or {}).get("url")
+    model = plan.get("served_model_name")
+    if not router_url or not model:
+        raise argparse.ArgumentTypeError(f"plan.json missing router.url or served_model_name: {plan_path}")
+    ep_name = ep_name or str(plan.get("prefix") or plan_path.stem)
+    detected_page = None
+    sibling_params = plan_path.parent / "params.json"
+    if sibling_params.is_file():
+        try:
+            params = json.loads(sibling_params.read_text(encoding="utf-8"))
+            pages = {
+                m.get("args", {}).get("page-size")
+                for m in (params.get("resolved") or {}).values()
+                if isinstance(m, dict) and isinstance(m.get("args"), dict) and "page-size" in m["args"]
+            }
+            int_pages = {p for p in pages if type(p) is int and p > 0}
+            if len(int_pages) == 1 and len(pages) == 1:
+                detected_page = next(iter(int_pages))
+        except (OSError, ValueError):
+            pass
+    return dict(
+        name=ep_name,
+        url=router_url.rstrip("/") + "/v1",
+        model=model,
+        key_env=key_env.strip(),
+        plan_path=str(plan_path),
+        detected_page=detected_page,
+    )
 
 
 def floor_page(n, page):
@@ -166,12 +216,15 @@ def emit(row, args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--endpoint", action="append", required=True, type=parse_endpoint,
+    parser.add_argument("--endpoint", action="append", default=[], type=parse_endpoint,
                         help="NAME=URL|MODEL[|KEY_ENV]; URL is the /v1 root; KEY_ENV names an env var")
+    parser.add_argument("--from-plan", action="append", default=[], type=parse_plan_endpoint,
+                        help="[NAME=]PLAN_JSON[|KEY_ENV]; read router.url, served_model_name (and sibling params.json page-size) from sglang-pd-deploy plan.json")
     parser.add_argument("--api", choices=("chat", "completions"), default="chat")
     parser.add_argument("--cases", default=",".join(CASES))
     parser.add_argument("--prefix-words", type=int, default=1500)
-    parser.add_argument("--page", type=int, default=256, help="engine page/block size")
+    parser.add_argument("--page", type=int, default=None,
+                        help="engine page/block size (default: auto-detected from sibling params.json when unambiguous, else 256)")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--turns", type=int, default=10)
     parser.add_argument("--gen-tokens", type=int, default=300)
@@ -180,6 +233,13 @@ def main(argv=None):
     parser.add_argument("--out")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
+    endpoints = list(args.endpoint) + list(args.from_plan)
+    if not endpoints:
+        parser.error("at least one --endpoint or --from-plan is required")
+    if args.page is None:
+        detected = {ep.get("detected_page") for ep in args.from_plan if ep.get("detected_page")}
+        args.page = next(iter(detected)) if len(detected) == 1 and not args.endpoint else 256
+    args.endpoint = endpoints
     cases = [c.strip() for c in args.cases.split(",") if c.strip()]
     bad = [c for c in cases if c not in CASES]
     if bad or not cases:
@@ -195,7 +255,7 @@ def main(argv=None):
                 run_case(r)
                 total += len(r.rows)
                 print(json.dumps(dict(plan=True, endpoint=ep["name"], url=ep["url"], model=ep["model"],
-                                      api=args.api, case=case, requests=len(r.rows),
+                                      api=args.api, page=args.page, case=case, requests=len(r.rows),
                                       prompt_words_est=r.prompt_words, key_env=ep["key_env"] or None,
                                       key_set=bool(ep["key_env"] and os.environ.get(ep["key_env"]))),
                                  ensure_ascii=False))

@@ -148,6 +148,49 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(v(None, 1, 768, 256), "PARTIAL")
         self.assertEqual(v(None, 0, 768, 256), "MISS")
 
+    def test_from_plan_reads_router_model_and_sibling_page_size(self):
+        srv = self.serve()
+        with tempfile.TemporaryDirectory() as td:
+            plan_path = Path(td) / "plan.json"
+            params_path = Path(td) / "params.json"
+            plan_path.write_text(json.dumps({
+                "prefix": "dcu1p1d",
+                "served_model_name": "m-from-plan",
+                "router": {"url": f"http://127.0.0.1:{srv.server_address[1]}"},
+            }), encoding="utf-8")
+            params_path.write_text(json.dumps({
+                "resolved": {
+                    "dcu1p1d_prefill_1": {"args": {"page-size": PAGE}},
+                    "dcu1p1d_decode_1": {"args": {"page-size": PAGE}},
+                },
+            }), encoding="utf-8")
+
+            # Preview auto-detects page from sibling params.json and uses prefix as default endpoint name
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cache_probe.main(["--from-plan", str(plan_path), "--cases", "repeat"])
+            self.assertEqual(code, 0)
+            plans = [json.loads(l) for l in stdout.getvalue().splitlines()]
+            self.assertEqual(len(plans), 1)
+            self.assertEqual(plans[0]["endpoint"], "dcu1p1d")
+            self.assertEqual(plans[0]["model"], "m-from-plan")
+            self.assertEqual(plans[0]["page"], PAGE)
+            self.assertTrue(plans[0]["url"].endswith("/v1"))
+
+            # Execute with explicit alias and explicit --page override
+            out = Path(td) / "probe.jsonl"
+            stdout2, stderr2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout2), contextlib.redirect_stderr(stderr2):
+                code2 = cache_probe.main([
+                    "--from-plan", f"dcu={plan_path}",
+                    "--cases", "repeat", "--prefix-words", "100", "--out", str(out), "--execute",
+                ])
+            self.assertEqual(code2, 0)
+            rows = [json.loads(l) for l in out.read_text(encoding="utf-8").splitlines()]
+            summary = [r for r in rows if r.get("summary")][0]
+            self.assertEqual(summary["endpoint"], "dcu")
+            self.assertEqual(summary["first_hit_at"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,4 +11,4 @@ description: 从配置、日志或快照记录一次运行的实际条件，重�
 2. 分开记录计划值和实际观测值，并标注证据来源、位置和适用时间。仅有配置时标为声明；没有证据时标未知。当前状态不能补写历史。条件中途变化时分段，无法分段则标明混合运行。采集默认只读，保留证据定位时去除凭据。
 3. 有对照时列出计划差异、额外差异和未知项。允许报告已测差异；若关键条件不齐或同时改变多个变量，说明归因限制及最小补证需求。
 
-交付运行条件、证据定位和限制，有对照时附差异表。用户或下游有格式要求时沿用；需要结构化输出或字段示例时用[清单约定](references/manifest-contract.md)。需要报告排版时可复制[精度模板](assets/accuracy-template.md)或[性能模板](assets/performance-template.md)。
+交付运行条件、证据定位和限制，有对照时附差异表。用户或下游有格式要求时沿用；需要结构化输出或字段示例时用[清单约定](references/manifest-contract.md)。若上游使用 `sglang-pd-deploy`，可用 `scripts/from_pd_plan.py --plan <plan.json> --out manifest.json` 直接从渲染产物生成初版 `declared` 清单（运行后须再结合实机日志核验升级为 `verified`）。需要报告排版时可复制[精度模板](assets/accuracy-template.md)或[性能模板](assets/performance-template.md)。
