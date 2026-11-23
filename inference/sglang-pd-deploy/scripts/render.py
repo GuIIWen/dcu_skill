@@ -806,11 +806,11 @@ def _expand_topology(top, cfg: Config, errors: list) -> list:
         return []
     for role in ROLES:
         c = size[role]
-        if c < per and per % c:
-            errors.append(f"cards_per_node={per} 不能被 {role}_cards={c} 整除")
+        if c > per:
+            errors.append(f"当前仅支持单机实例：{role}_cards={c} 大于 cards_per_node={per}（跨节点多机 TP/EP 暂不支持）")
             ok = False
-        elif c > per and c % per:
-            errors.append(f"{role}_cards={c} 必须是 cards_per_node={per} 的整数倍（跨节点实例每台用满全部卡）")
+        elif c < per and per % c:
+            errors.append(f"cards_per_node={per} 不能被 {role}_cards={c} 整除")
             ok = False
     if not ok:
         return []
@@ -858,15 +858,12 @@ def _explicit_specs(raw: dict, cfg: Config, errors: list) -> list:
                 errors.append(f"{where}: node 与 nodes 只能写一个")
                 aliases = []
             elif nodes is not None:
-                if not isinstance(nodes, list) or not nodes or not all(isinstance(x, str) for x in nodes):
-                    errors.append(f"{where}: nodes 必须是非空的节点别名列表")
-                    aliases = []
-                else:
-                    aliases = nodes
+                errors.append(f"{where}: 当前仅支持单机实例，暂不支持跨节点字段 nodes（请改用单节点 node）")
+                aliases = []
             elif isinstance(node, str):
                 aliases = [node]
             else:
-                errors.append(f"{where}: node（或 nodes）必填")
+                errors.append(f"{where}: node 必填")
                 aliases = []
             for a in aliases:
                 if a not in cfg.nodes:
