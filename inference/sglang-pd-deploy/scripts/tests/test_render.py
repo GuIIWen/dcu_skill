@@ -206,6 +206,8 @@ class RenderTests(unittest.TestCase):
 
             p1 = params["resolved"]["testpd_prefill_1"]
             self.assertNotIn("enable-hierarchical-cache", p1["args"])
+            # TBO is decoupled from HiCache and stays preserved when hicache=false
+            self.assertTrue(p1["args"].get("enable-two-batch-overlap"))
             self.assertNotIn("speculative-algorithm", p1["args"])
             self.assertNotIn("speculative-draft-model-path", p1["args"])
             self.assertNotIn("SGLANG_DSPARK_FAST_KERNEL", p1["env"])
@@ -290,6 +292,93 @@ class RenderTests(unittest.TestCase):
             toml_path.write_text(bad_derived, encoding="utf-8")
             _, errors, _ = render.load(toml_path)
             self.assertTrue(any("HIP_VISIBLE_DEVICES" in e for e in errors), errors)
+
+    def test_mooncake_off_preserves_non_mooncake_l3_backend(self):
+        feat = "[features]\nhicache = true\nmooncake = false\nmtp = true"
+        toml_text = make_deploy_toml(features_block=feat).replace(
+            '"hicache-storage-backend" = "mooncake"',
+            '"hicache-storage-backend" = "file"',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            rc, out = self._render_toml(td, toml_text)
+            self.assertEqual(rc, 0)
+            plan = json.loads((out / "plan.json").read_text(encoding="utf-8"))
+            params = json.loads((out / "params.json").read_text(encoding="utf-8"))
+            self.assertFalse(plan["mooncake"]["enabled"])
+            self.assertTrue(plan["mooncake"]["hicache_enabled"])
+            p1 = params["resolved"]["testpd_prefill_1"]
+            self.assertEqual(p1["args"].get("hicache-storage-backend"), "file")
+            self.assertEqual(p1["args"].get("hicache-storage-prefetch-policy"), "timeout")
+            self.assertNotIn("MOONCAKE_MASTER", p1["env"])
+
+    def test_tbo_without_cp_and_multi_prefill_write_back_warnings(self):
+        # 3P1D default has round_robin + write_back -> should warn
+        top = (
+            "[topology]\n"
+            "prefill = 3\n"
+            "decode = 1\n"
+            "prefill_cards = 4\n"
+            "decode_cards = 4\n"
+            "cards_per_node = 8\n"
+            'nodes = ["n1", "n2"]'
+        )
+        toml_no_cp = make_deploy_toml(topology_block=top).replace(
+            '"enable-prefill-cp" = true',
+            '"enable-prefill-cp" = false',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            toml_path = Path(td) / "nocp.toml"
+            toml_path.write_text(toml_no_cp, encoding="utf-8")
+            _, errors, warnings = render.load(toml_path)
+            self.assertEqual(errors, [])
+            self.assertTrue(any("enable-two-batch-overlap" in w and "enable-prefill-cp" in w for w in warnings), warnings)
+            self.assertTrue(any("CP 参数" in w for w in warnings), warnings)
+            self.assertTrue(any("round_robin" in w and "write_back" in w for w in warnings), warnings)
+
+    def test_decode_radix_and_offload_coupling_checks(self):
+        # Decode radix + DSPARK without SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE=1 -> hard error
+        toml_bad_radix = make_deploy_toml().replace(
+            '"disaggregation-transfer-backend" = "mooncake"\n',
+            '"disaggregation-transfer-backend" = "mooncake"\n',
+        )
+        toml_bad_radix = toml_bad_radix + '\n"disaggregation-decode-enable-radix-cache" = true\n'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad_radix.toml"
+            p.write_text(toml_bad_radix, encoding="utf-8")
+            _, errors, _ = render.load(p)
+            self.assertTrue(any("SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE=1" in e for e in errors), errors)
+
+        # Adding SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE=1 passes validation
+        toml_ok_radix = toml_bad_radix.replace(
+            'DEEPEP_ENABLE_LL_LAYERED_OPT = "1"',
+            'DEEPEP_ENABLE_LL_LAYERED_OPT = "1"\nSGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE = "1"',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ok_radix.toml"
+            p.write_text(toml_ok_radix, encoding="utf-8")
+            _, errors, _ = render.load(p)
+            self.assertEqual(errors, [])
+
+        # Decode offload without hicache-storage-backend -> hard error
+        toml_bad_offload = make_deploy_toml() + '\n"disaggregation-decode-enable-offload-kvcache" = true\n'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad_offload.toml"
+            p.write_text(toml_bad_offload, encoding="utf-8")
+            _, errors, warnings = render.load(p)
+            self.assertTrue(any("hicache-storage-backend" in e for e in errors), errors)
+            self.assertTrue(any("Unsupported KV cache type" in w for w in warnings), warnings)
+
+    def test_parallel_long_flags_and_short_long_conflict(self):
+        # Conflicting dp vs dp-size on decode -> hard error
+        toml_conflict = make_deploy_toml() + '\n"dp-size" = 4\n'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "conflict.toml"
+            p.write_text(toml_conflict, encoding="utf-8")
+            _, errors, _ = render.load(p)
+            self.assertTrue(any("dp" in e and "dp-size" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

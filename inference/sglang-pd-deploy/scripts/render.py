@@ -73,7 +73,7 @@ MOONCAKE_TOOLS_CHECK = ("command -v mooncake_master && mooncake_master --help 2>
 FEATURE_NAMES = ("hicache", "mooncake", "mtp")
 FEATURE_ARG_KEYS = {
     "hicache": (
-        "enable-hierarchical-cache", "hicache-ratio", "enable-two-batch-overlap",
+        "enable-hierarchical-cache", "hicache-ratio",
         "hicache-mem-layout", "hicache-io-backend", "hicache-write-policy",
         "hicache-storage-backend", "hicache-storage-prefetch-policy",
     ),
@@ -407,15 +407,29 @@ def _feature_values(raw_features, params, errors) -> dict:
     return values
 
 
-def _strip_disabled_features(env: dict, args: dict, features: dict):
+def _strip_disabled_features(env: dict, args: dict, features: dict, *, inherited_backend=None):
     """Remove feature-owned values after role/instance overlays are merged."""
     removed = {"env": {}, "args": {}}
+    hicache_on = features.get("hicache", True)
     for feature in FEATURE_NAMES:
         if features.get(feature, True):
             continue
         for key in FEATURE_ENV_KEYS[feature]:
             if key in env:
                 removed["env"][key] = env.pop(key)
+        if feature == "mooncake" and hicache_on:
+            # Disabling Mooncake Store while CPU HiCache stays on only removes the
+            # Mooncake backend; an explicit non-Mooncake L3 backend (e.g. file) is preserved.
+            eff_backend = args.get("hicache-storage-backend", inherited_backend)
+            is_mooncake_backend = isinstance(eff_backend, str) and eff_backend.strip().lower() == "mooncake"
+            if is_mooncake_backend:
+                if "hicache-storage-backend" in args:
+                    removed["args"]["hicache-storage-backend"] = args.pop("hicache-storage-backend")
+                if "hicache-storage-prefetch-policy" in args:
+                    removed["args"]["hicache-storage-prefetch-policy"] = args.pop("hicache-storage-prefetch-policy")
+            elif not eff_backend and "hicache-storage-prefetch-policy" in args:
+                removed["args"]["hicache-storage-prefetch-policy"] = args.pop("hicache-storage-prefetch-policy")
+            continue
         for key in FEATURE_ARG_KEYS[feature]:
             if key in args:
                 removed["args"][key] = args.pop(key)
@@ -435,6 +449,10 @@ def feature_policy(features: dict) -> dict:
     policy["mooncake"]["enabled"] = (
         policy["hicache"]["enabled"] and policy["mooncake"]["enabled"])
     policy["mooncake"]["requires"] = ["hicache"]
+    policy["mooncake"]["note"] = (
+        "hicache=true 且 mooncake=false 时仅移除 hicache-storage-backend=mooncake 及对应 prefetch-policy "
+        "和 4 项 Store 环境变量；若显式指定了其它 L3 后端（如 file），则予以保留。"
+    )
     return policy
 
 
@@ -668,7 +686,8 @@ def load(toml_path: Path, params_path=None):
     specs = _expand_specs(raw, cfg, errors)
     _apply_instance_params(params, specs, cfg, errors)
     for sp in specs:
-        _strip_disabled_features(sp.env, sp.args, cfg.features)
+        inherited_backend = role_args_raw[sp.role].get("hicache-storage-backend")
+        _strip_disabled_features(sp.env, sp.args, cfg.features, inherited_backend=inherited_backend)
     for gi, sp in enumerate(specs):
         where = f"{sp.role}_{sp.idx}"
         auto = {"port": cfg.http_base, "bootstrap_port": cfg.bootstrap_base,
@@ -699,6 +718,7 @@ def load(toml_path: Path, params_path=None):
     _check_topology(cfg, errors)
     _check_dist_init_ranges(cfg, errors)
     _check_parallel(cfg, errors)
+    _check_param_couplings(cfg, errors, warnings)
 
     # 提示类告警
     for a in cfg.unused_nodes:
@@ -707,8 +727,12 @@ def load(toml_path: Path, params_path=None):
         if cfg.mooncake_enabled:
             if not i.args.get("enable-hierarchical-cache"):
                 warnings.append(f"{i.name} 未启用 enable-hierarchical-cache，无法分配 HICache Store segment")
-            if i.args.get("hicache-storage-backend") != "mooncake":
-                warnings.append(f"{i.name} 的 hicache-storage-backend 不是 mooncake")
+            backend = i.args.get("hicache-storage-backend")
+            if backend != "mooncake":
+                warnings.append(
+                    f"{i.name} 的 hicache-storage-backend={backend!r} 不是 mooncake，但 features.mooncake=true 仍会启动 mooncake_master；"
+                    "若使用其它 L3 后端，请设置 features.mooncake=false"
+                )
     if cfg.instances and not errors and not cfg.validated_scenario:
         cfg.scenario_warning = (f"当前场景（{describe_scenario(cfg)}）与文档验证场景（单节点 {VALIDATED_CARDS} 卡/实例）"
                                 f"不同：env/args 中的调优参数未在该场景验证过，起不来时按 SKILL.md 排障表查 cookbook。")
@@ -960,10 +984,93 @@ def _check_parallel(cfg: Config, errors: list):
             tp = to_int(i.args["tp-size"])
             if tp != n:
                 errors.append(f"{i.name}: tp-size={i.args['tp-size']!r} 必须等于 len(cards)={n}")
-        for k in ("dp", "ep", "attn-cp-size"):
+        for k in ("dp", "dp-size", "ep", "ep-size", "attn-cp-size"):
             v = to_int(i.args.get(k))
             if v is not None and v > n:
                 errors.append(f"{i.name}: {k}={v} 大于 len(cards)={n}")
+        for short_k, long_k in (("dp", "dp-size"), ("ep", "ep-size")):
+            if short_k in i.args and long_k in i.args and str(i.args[short_k]) != str(i.args[long_k]):
+                errors.append(f"{i.name}: {short_k}={i.args[short_k]!r} 与 {long_k}={i.args[long_k]!r} 同时指定且值冲突")
+
+
+def _check_param_couplings(cfg: Config, errors: list, warnings: list):
+    """检查 PD 分离下的已知参数强耦合与互斥约束（对照 SGLang 0.5.18 源码与实测）。"""
+    for i in cfg.instances:
+        args, env = i.args, i.env
+        # 1. Prefill TBO 与 Context Parallelism（enable-prefill-cp）耦合
+        if i.role == "prefill":
+            cp_on = bool(args.get("enable-prefill-cp"))
+            if args.get("enable-two-batch-overlap") and not cp_on:
+                warnings.append(
+                    f"{i.name} 启用了 enable-two-batch-overlap 但未启用 enable-prefill-cp："
+                    "SGLang 0.5.18 / DSV4 实测无 CP 开启 TBO 会触发 TboForwardBatchPreparer.filter_batch 崩溃，"
+                    "关闭 CP 时请同时设 enable-two-batch-overlap=false"
+                )
+            if not cp_on:
+                dangling_cp = [k for k in ("cp-strategy", "attn-cp-size") if k in args]
+                if dangling_cp:
+                    warnings.append(f"{i.name} 未启用 enable-prefill-cp，但仍保留 CP 参数: {', '.join(dangling_cp)}")
+
+        # 2. Decode 侧缓存开关强约束
+        decode_radix = bool(args.get("disaggregation-decode-enable-radix-cache"))
+        decode_offload = bool(args.get("disaggregation-decode-enable-offload-kvcache"))
+        if decode_radix:
+            if i.role != "decode":
+                errors.append(f"{i.name}: disaggregation-decode-enable-radix-cache 仅适用于 decode 实例")
+            if args.get("disable-radix-cache"):
+                errors.append(f"{i.name}: disaggregation-decode-enable-radix-cache 与 disable-radix-cache 互斥")
+            if args.get("enable-hierarchical-cache"):
+                errors.append(f"{i.name}: disaggregation-decode-enable-radix-cache 仅支持 L1，与 enable-hierarchical-cache 互斥")
+            if str(args.get("disaggregation-transfer-backend", "")).strip().lower() == "fake":
+                errors.append(f"{i.name}: disaggregation-decode-enable-radix-cache 不支持 disaggregation-transfer-backend=fake")
+            spec_alg = str(args.get("speculative-algorithm", "")).strip().upper()
+            exp_flag = str(env.get("SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE", "")).strip().lower()
+            if spec_alg == "DSPARK" and exp_flag not in ("1", "true", "yes"):
+                errors.append(
+                    f"{i.name}: decode 启用 disaggregation-decode-enable-radix-cache 且使用 DSPARK 时，"
+                    "必须设置环境变量 SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE=1（否则启动报 incompatible with speculative decoding）"
+                )
+        if decode_offload:
+            if i.role != "decode":
+                errors.append(f"{i.name}: disaggregation-decode-enable-offload-kvcache 仅适用于 decode 实例")
+            if not args.get("hicache-storage-backend"):
+                errors.append(f"{i.name}: disaggregation-decode-enable-offload-kvcache 需要配置 hicache-storage-backend")
+            if str(args.get("disaggregation-decode-retraction-backup", "")).strip().lower() == "host_pool":
+                errors.append(f"{i.name}: disaggregation-decode-enable-offload-kvcache 不兼容 disaggregation-decode-retraction-backup=host_pool")
+            warnings.append(
+                f"{i.name} 启用了 disaggregation-decode-enable-offload-kvcache："
+                "SGLang 0.5.18 上 DeepSeek-V4 混合 SWA 池实测会报 Unsupported KV cache type，请确认镜像已支持"
+            )
+        if args.get("enable-unified-cache-external-linker") and args.get("disable-radix-cache"):
+            errors.append(f"{i.name}: enable-unified-cache-external-linker 与 disable-radix-cache 互斥")
+
+        # 3. 已弃用环境变量告警
+        if "SGLANG_ENABLE_UNIFIED_RADIX_TREE" in env:
+            warnings.append(f"{i.name} 设置了已弃用的 SGLANG_ENABLE_UNIFIED_RADIX_TREE（SGLang 0.5.18 默认启用 unified radix tree）")
+
+        # 4. 手动删掉 speculative-algorithm 但未关闭 features.mtp 导致残留 DSPARK 参数
+        if cfg.features.get("mtp", True) and "speculative-algorithm" not in args:
+            leftover_args = [k for k in FEATURE_ARG_KEYS["mtp"] if k in args]
+            leftover_env = [k for k in FEATURE_ENV_KEYS["mtp"] if k in env]
+            if leftover_args or leftover_env:
+                warnings.append(
+                    f"{i.name} 未设置 speculative-algorithm，但仍残留 MTP 参数/环境变量"
+                    f"（args={leftover_args or '无'}, env={len(leftover_env)} 项）；如需关闭 MTP 请设 features.mtp=false"
+                )
+
+    # 5. 多 Prefill + round_robin + write_back 告警
+    if len(cfg.prefills) > 1 and cfg.prefill_policy == "round_robin":
+        wb_prefills = [
+            i.name for i in cfg.prefills
+            if i.args.get("enable-hierarchical-cache")
+            and str(i.args.get("hicache-write-policy", "")).strip().lower() == "write_back"
+        ]
+        if wb_prefills:
+            warnings.append(
+                f"多 Prefill（{len(cfg.prefills)}P）下 router.prefill_policy=round_robin 且 {', '.join(wb_prefills)} 使用 "
+                "hicache-write-policy=write_back：写回仅在 GPU 驱逐时落入主机/L3，轮询分散易致跨实例 L3 命中率为 0；"
+                "建议改为 write_through 或调整路由策略（如 cache_aware / 会话亲和）"
+            )
 
 
 # ───────────────────────── 渲染小工具 ─────────────────────────

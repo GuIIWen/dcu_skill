@@ -33,11 +33,12 @@ prefix = "dsv4flash"   # [必填] 容器/实例名前缀：<prefix>_prefill_<n>�
 
 # ───────────────────────── 功能开关 ─────────────────────────
 # 默认均开启。用户要求关闭时优先改这里，或在 --params JSON 的 features 段改：
-#   hicache = false：自动移除 enable-hierarchical-cache、hicache-*、enable-two-batch-overlap；
+#   hicache = false：自动移除 enable-hierarchical-cache、hicache-*（7 项 HiCache 参数）；
 #                  关闭 Store master / HTTP metadata，移除对应的四项派生 MOONCAKE_* 环境变量；
-#                  保留 disaggregation-transfer-backend=mooncake（P2PHANDSHAKE，仍负责 PD 传输）。
-#   mooncake = false：仅关闭 L3 Store，移除 hicache-storage-backend / hicache-storage-prefetch-policy
-#                  和四项 Store 环境变量；保留 CPU HiCache 的启用、比例、布局、IO、写策略及 overlap 参数。
+#                  保留 disaggregation-transfer-backend=mooncake（P2PHANDSHAKE，仍负责 PD 传输）
+#                  以及与 HiCache 无关的 enable-two-batch-overlap（TBO 与 enable-prefill-cp 强相关）。
+#   mooncake = false：仅关闭 Mooncake L3 Store，移除 hicache-storage-backend=mooncake、对应 prefetch-policy
+#                  和四项 Store 环境变量；保留 CPU HiCache 参数（若显式配置了其它 L3 后端如 file，也予以保留）。
 #   mtp     = false：自动移除 speculative-* 参数和 DSPARK/MTP 专用环境变量；
 #                  派生的 speculative-draft-model-path 也会随之消失；DeepEP 通用容量配置保留。
 [features]

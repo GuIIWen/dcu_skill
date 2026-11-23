@@ -11,18 +11,17 @@ mooncake = false
 mtp = true
 ```
 
-`--params` JSON 同样接受 `features.mooncake=false`，优先于 TOML。此时保留 `--enable-hierarchical-cache`、`--hicache-ratio`、`--enable-two-batch-overlap`、`--hicache-mem-layout`、`--hicache-io-backend`、`--hicache-write-policy`；只移除 `--hicache-storage-backend`、`--hicache-storage-prefetch-policy` 和下面列出的四项 Store 环境变量。实例覆盖也不能重新引入被关闭的 Store 参数。
+`--params` JSON 同样接受 `features.mooncake=false`，优先于 TOML。此时保留 `--enable-hierarchical-cache`、`--hicache-ratio`、`--hicache-mem-layout`、`--hicache-io-backend`、`--hicache-write-policy` 以及与 HiCache 无关的 `--enable-two-batch-overlap`；仅移除 `--hicache-storage-backend=mooncake`、对应 `--hicache-storage-prefetch-policy` 和下面列出的四项 Store 环境变量。若用户显式改用非 Mooncake 的 L3 后端（例如 `file`），`mooncake=false` 不会删除该后端及其 prefetch 策略。实例覆盖不能重新引入被关闭的 Mooncake Store 参数。
 
-旧版没有独立 Store 开关；若旧参数文件通过 `hicache=false` 关闭了 Mooncake，其 `args` 中的 HiCache 参数已经被移除。迁移时设置 `hicache=true, mooncake=false`，并从原配置或模板补回六项 CPU HiCache/overlap 参数后重新渲染；渲染器不会替已有参数文件补齐模板。
+旧版没有独立 Store 开关；若旧参数文件通过 `hicache=false` 关闭了 Mooncake，其 `args` 中的 HiCache 参数已经被移除。迁移时设置 `hicache=true, mooncake=false`，并从原配置或模板补回五项 CPU HiCache 参数后重新渲染；渲染器不会替已有参数文件补齐模板。
 
 ## 关闭 HICache
 
-当前模板只在 Prefill 启用 HICache，所以其默认配置移除以下八项；若实例覆盖给 Decode 添加了同组参数，关闭功能时同样移除：
+当前模板只在 Prefill 启用 HICache，所以其默认配置移除以下七项；若实例覆盖给 Decode 添加了同组参数，关闭功能时同样移除：
 
 ```text
 --enable-hierarchical-cache
 --hicache-ratio 3
---enable-two-batch-overlap
 --hicache-mem-layout page_first
 --hicache-io-backend kernel
 --hicache-write-policy write_back
@@ -30,7 +29,7 @@ mtp = true
 --hicache-storage-prefetch-policy timeout
 ```
 
-`--enable-two-batch-overlap` 是计算/通信重叠优化，并非 HICache 专用依赖；按本部署模板约定与上述配置一并移除，不把这一约定推广为 SGLang 的通用要求。关闭 HICache 不等于关闭模型自身的 KV cache。
+`--enable-two-batch-overlap`（TBO）是计算/通信重叠优化，与 HICache 无关，因此不再随 `hicache=false` 一并删除。**注意 TBO 与 Prefill Context Parallelism 强耦合**：在 SGLang 0.5.18 / DeepSeek-V4 实测中，关闭 `--enable-prefill-cp` 但保留 `--enable-two-batch-overlap` 会在首 batch 触发 `TboForwardBatchPreparer.filter_batch` 崩溃；`render.py` 会在检测到“无 CP 却开 TBO”时输出明确告警。关闭 HICache 不等于关闭模型自身的 KV cache。
 
 ### 从日志确认是否关闭
 
@@ -108,3 +107,16 @@ Prefill、Decode 模板默认均加入：
 这是 DeepSeek-V4 chat reasoning effort profile 的模型配置；不是 HICache 或 MTP 参数。两项功能关闭时仍保留。镜像内对应实现为 `srt/entrypoints/openai/chat_encoding.py` 的 `resolve_dsv4_reasoning_effort_profile()`，由 `serving_chat.py` 读取配置。
 
 已有参数文件需显式迁移：将键 `dsv4_reasoning_effort_profile` 合并进两个角色已有的 `json-model-override-args` JSON 对象，再重新渲染。保留用户的其它 override 键，并把最终 JSON 交给用户核对。
+
+## PD 参数强耦合与校验规则（`render.py`）
+
+`scripts/render.py` 在校验阶段会检查以下基于 SGLang 0.5.18 源码与实测的参数约束：
+
+- **TBO 与 Prefill CP（告警）**：`--enable-two-batch-overlap` 与 HiCache 无关，不再随 `hicache=false` 删除；但若 Prefill 关闭 `--enable-prefill-cp` 却保留 `--enable-two-batch-overlap`，SGLang 0.5.18 / DSV4 会在首 batch 触发 `TboForwardBatchPreparer.filter_batch` 崩溃，渲染器会发出告警（同时检查残留的 `cp-strategy`/`attn-cp-size`）。
+- **非 Mooncake L3 后端（保留）**：`hicache=true, mooncake=false` 仅删除 `hicache-storage-backend=mooncake` 及对应 `prefetch-policy`；显式配置为 `file` 等其它后端时予以保留。若 `mooncake=true` 但 backend 不是 `mooncake`，渲染器提示改为 `mooncake=false`。
+- **多 Prefill + `round_robin` + `write_back`（告警）**：`len(prefills) > 1` 且 `router.prefill_policy=round_robin` 搭配 `hicache-write-policy=write_back` 时，轮询分散易致跨实例 L3 命中率为 0，渲染器提示改用 `write_through` 或调整路由策略。
+- **Decode 侧缓存强约束（硬校验错误 + 告警）**：
+  - `--disaggregation-decode-enable-radix-cache` 仅可用于 decode；与 `disable-radix-cache`、`enable-hierarchical-cache`（L1-only）、`disaggregation-transfer-backend=fake` 互斥；与 `speculative-algorithm=DSPARK` 同开时必须同时设 `SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE=1`。
+  - `--disaggregation-decode-enable-offload-kvcache` 仅可用于 decode，必须配 `hicache-storage-backend` 且不能与 `disaggregation-decode-retraction-backup=host_pool` 共存；当前 DSV4 混合 SWA 池实测报 `Unsupported KV cache type`，渲染器另发告警。
+  - `--enable-unified-cache-external-linker` 与 `--disable-radix-cache` 互斥；设置已弃用的 `SGLANG_ENABLE_UNIFIED_RADIX_TREE` 会发告警。
+- **并行与 MTP 残留检查**：同时校验短名/长名 `dp`/`dp-size`、`ep`/`ep-size`（冲突报错）；手动删除 `speculative-algorithm` 但未关 `features.mtp` 时对残留 DSPARK 配置告警。

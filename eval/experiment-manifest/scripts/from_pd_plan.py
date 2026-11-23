@@ -139,7 +139,8 @@ def build_manifest(plan_path: Path, params_path: Path | None, *, run_id: str | N
             "容器内模型路径（权重修订/哈希需另行核对）",
         )
         parallel = {}
-        for k in ("tp-size", "dp-size", "ep-size", "attn-cp-size", "mem-fraction-static", "context-length"):
+        for k in ("tp-size", "dp", "dp-size", "ep", "ep-size", "attn-cp-size",
+                  "mem-fraction-static", "context-length"):
             vals = _collect_role_arg(resolved, k)
             if vals:
                 parallel[k] = vals

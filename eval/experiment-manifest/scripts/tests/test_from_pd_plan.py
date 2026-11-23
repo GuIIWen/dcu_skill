@@ -157,6 +157,8 @@ class FromPdPlanTests(unittest.TestCase):
             self.assertEqual(m["fields"]["model.served_name"]["requested"], "DeepSeek-V4-Flash")
             self.assertEqual(m["fields"]["cache.router"]["requested"]["url"], "http://10.0.0.1:30000")
             self.assertIn("request.model_overrides", m["fields"])
+            self.assertEqual(m["fields"]["runtime.parallelism"]["requested"]["dp"], {"decode": 8, "prefill": 1})
+            self.assertEqual(m["fields"]["runtime.parallelism"]["requested"]["ep"], {"decode": 8})
 
 
 if __name__ == "__main__":
