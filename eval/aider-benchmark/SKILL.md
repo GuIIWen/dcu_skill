@@ -1,6 +1,6 @@
 ---
 name: aider-benchmark
-description: 用 remote-linux MCP 在 GPU/DCU 节点的容器里安装并运行 aider 的 polyglot benchmark（225 道 Exercism 习题，cpp/go/java/javascript/python/rust），对接 OpenAI 兼容的 sglang 服务。覆盖：镜像与工具链安装、起容器、跑测试时用到的参数（线程数、超时、思考模式与 reasoning_effort、temperature）、汇总结果、复现"思考阶段重复循环"的单请求。当用户要装 aider benchmark 环境、跑 benchmark、调这些参数、看结果或排查超时/循环时使用。
+description: 通过用户提供的连接方式（SSH/跳板机/Ansible/Kubernetes exec/remote-linux MCP 等）在 GPU/DCU 节点的容器里安装并运行 aider 的 polyglot benchmark（225 道 Exercism 习题，cpp/go/java/javascript/python/rust），对接 OpenAI 兼容的 sglang 服务。覆盖：镜像与工具链安装、起容器、跑测试时用到的参数（线程数、超时、思考模式与 reasoning_effort、temperature）、汇总结果、复现"思考阶段重复循环"的单请求。当用户要装 aider benchmark 环境、跑 benchmark、调这些参数、看结果或排查超时/循环时使用。
 ---
 
 # aider polyglot benchmark：安装与测试
@@ -10,14 +10,14 @@ description: 用 remote-linux MCP 在 GPU/DCU 节点的容器里安装并运行 
 - 只覆盖 aider 仓库 `5dc9490bb`（v0.86.3.dev53）自带的 `benchmark/benchmark.py` 和 polyglot-benchmark 数据集（225 题：cpp 26、go 39、java 47、javascript 49、python 34、rust 30）。其他 aider 版本、其他 benchmark 不适用。
 - 对接的模型服务是 OpenAI 兼容接口（本环境是 sglang PD 分离部署的 DeepSeek-V4-Flash，经 router 的 `:30000/v1`）。
 - 运行环境：Ubuntu 22.04 容器（镜像 `aider_run`），宿主机是 Hygon DCU 节点（node-A/node-B）。
-- 依赖 remote-linux MCP 的 `exec`、`write_file`、`read_file`。下文 `<SKILL>` 是本 skill 目录，里面有 `scripts/`、`configs/`、`repro/`、`references/`。参数的完整说明和实测数据见 `references/params.md`。
+- 不依赖特定连接工具：需要一个能在节点上执行命令（返回退出码和输出）、上传文件、读取文件的连接适配器，如 SSH/跳板机、Ansible、Kubernetes exec/cp、remote-linux MCP 或人工执行，写法同 sglang-pd-deploy。下文 `<SKILL>` 是本 skill 目录，里面有 `scripts/`、`configs/`、`repro/`、`references/`。参数的完整说明和实测数据见 `references/params.md`。
 
 ## 必须遵守
 
 1. benchmark 会执行模型生成的代码，**只在容器里跑，不在宿主机上跑**。
 2. 节点上有别人的服务和容器。起任务前先看服务是否空闲（`curl <host>:<端口>/get_load`，`num_reqs` 不是 0 就告诉用户）；不停、不重启别人的服务和容器；只结束自己起的进程，按 pid 或带方括号的模式。
-3. 判断进程是否还在，**不能用普通的 `pgrep -f 关键词`**：exec 外壳的命令行本身含这个关键词，会匹配到自己。用 `pgrep -f '[b]enchmark.py 运行名'`，或看结果文件。
-4. exec 单次调用静默超过约 300 秒会被中止。长任务用 `docker exec -d ... setsid nohup ... &` 放后台，轮询每次不超过约 100 秒；hop/ssh 偶发失败，等 20 秒重试。
+3. 判断进程是否还在，**不能用普通的 `pgrep -f 关键词`**：命令外壳（`ssh ... bash -c`、MCP exec 等）的命令行包含这个关键词时，pgrep 会匹配到自己。用 `pgrep -f '[b]enchmark.py 运行名'`，或看结果文件。
+4. 单次调用有超时的连接（如 remote-linux MCP 静默约 300 秒会中止），以及会随会话断开结束的连接，长任务都用 `docker exec -d ... setsid nohup ... &` 放后台，轮询每次不超过约 100 秒；hop/ssh 偶发失败，等 20 秒重试。
 5. 结果目录里的文件是容器里的 root 写的（宿主机上是 root:root），删除要 sudo。不要随意删历史结果。
 6. 改 `benchmark.py` 之前先备份。本环境里改过 `LONG_TIMEOUT`（见 `references/params.md`）。
 7. 起容器、`docker commit`、`docker load`、改 docker/containerd 配置都先告诉用户；删镜像、删容器只在用户明确要求时做。

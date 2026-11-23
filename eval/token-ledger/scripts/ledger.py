@@ -8,6 +8,7 @@ from pathlib import Path
 
 METRICS = ("input_total", "cache_read", "cache_creation", "input_uncached", "output")
 IDS = ("run_id", "trial_id", "session_id", "request_id", "attempt_id")
+OPTIONAL = ("seq", "context_reset")
 
 
 def number(v):
@@ -76,6 +77,10 @@ def validate(row):
     if not isinstance(source, dict) or any(not isinstance(source.get(k), str) or not source[k].strip()
                                           for k in ("path", "locator")):
         raise ValueError("source.path and source.locator required")
+    if "seq" in row and (type(row["seq"]) is not int or row["seq"] < 0):
+        raise ValueError("seq must be a nonnegative integer")
+    if "context_reset" in row and type(row["context_reset"]) is not bool:
+        raise ValueError("context_reset must be a boolean")
     normalize(row)
 
 
@@ -97,10 +102,13 @@ def deduplicate(rows):
             by_revision[rev] = (canonical, row)
         if len({(r["kind"], r["format"]) for r in group}) != 1:
             raise ValueError("kind/format changed within one attempt: " + repr(key))
+        if len({tuple((k in r, r.get(k)) for k in OPTIONAL) for r in group}) != 1:
+            raise ValueError("seq/context_reset changed within one attempt: " + repr(key))
         ordered = [by_revision[i][1] for i in sorted(by_revision)]
         latest = ordered[-1]
         chosen = next((r for r in reversed(ordered) if r["usage"]), latest)
         out = {k: latest[k] for k in IDS + ("kind", "status", "format")}
+        out.update({k: latest[k] for k in OPTIONAL if k in latest})
         out.update(normalize(chosen))
         out["usage_revision"] = chosen["revision"]
         out["latest_revision"] = latest["revision"]

@@ -1,0 +1,4 @@
+interface:
+  display_name: "前缀缓存探针"
+  short_description: "在 OpenAI 兼容端点上探测前缀缓存命中行为，支持多端点对照"
+  default_prompt: "使用 $prefix-cache-probe 先预览探测计划，确认端点可用后对比这两个端点的前缀缓存行为。"

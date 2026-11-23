@@ -1,11 +1,17 @@
 ---
 name: node-setup
-description: 用 remote-linux MCP 给全新的 GPU/DCU 节点做初始化：勘察磁盘/docker/驱动现状、把新盘格式化挂载到 /data0 /data1、安装 docker 并改 data-root、安装海光 DCU 驱动。当用户要初始化新节点、挂盘、装 docker、装 DCU 驱动或检查节点是否就绪时使用。每一步先勘察再动手，破坏性操作先让用户确认。
+description: 通过用户提供的连接方式（SSH/跳板机/Ansible/Kubernetes exec/remote-linux MCP/人工执行等）给全新的 GPU/DCU 节点做初始化：勘察磁盘/docker/驱动现状、把新盘格式化挂载到 /data0 /data1、安装 docker 并改 data-root、安装海光 DCU 驱动。当用户要初始化新节点、挂盘、装 docker、装 DCU 驱动或检查节点是否就绪时使用。每一步先勘察再动手，破坏性操作先让用户确认。
 ---
 
 # 节点初始化 (node-setup)
 
-通过 remote-linux MCP 的 `exec` 在目标节点上跑本目录的脚本。脚本应以 UTF-8、LF 换行传输；不要让 PowerShell 的文本管道把 CRLF 或本地编码带到远端。脚本是文本，把内容作为 `command` 传给节点即可，也可以先上传到 `/tmp`。
+在目标节点上跑本目录的脚本。本 skill 不依赖特定连接工具；开始前和用户确定一种连接适配器，按 sglang-pd-deploy 的同样思路把下面的操作映射过去：
+
+- `run(target, command, timeout)`：在节点上执行命令，返回退出码、stdout、stderr。
+- `upload(target, local_path, remote_path)`：把脚本传到节点，保持 UTF-8、LF 换行。
+- `read_logs(target, path, tail)`：读日志尾部，用于驱动安装轮询。
+
+适配器可以是 SSH/ProxyJump、Ansible、Kubernetes exec/cp、remote-linux MCP 或人工执行，复用用户已有的认证，不把密码、token 或私钥写进脚本、日志或对话。脚本可以先上传到 `/tmp` 再执行，也可以经 stdin 传入，如 `ssh <host> 'bash -s' < survey.sh`；带参数时写成 `ssh <host> 'PAIRS="..." bash -s' < setup_mount.sh`。不要让 PowerShell 的文本管道把 CRLF 或本地编码带到远端。
 
 ## 原则
 
@@ -14,11 +20,11 @@ description: 用 remote-linux MCP 给全新的 GPU/DCU 节点做初始化：勘�
 - 脚本都是幂等的，已完成的步骤会自己跳过，重复跑安全。
 - 分区、格式化、改 fstab、装驱动（会烧 VBIOS）、重启都不可逆或影响大。动手前把要碰的盘/路径列给用户，等明确确认。
 - 多节点时每台独立勘察、独立确认，不要因为一台的结果套用到另一台。
-- 远端默认工作目录不存在时，先用 `cwd=/` 或 `cwd=/tmp` 创建目标工作目录，再切换到用户确认的目录；不要为了绕过目录不存在而擅自修改 remote-linux config。
+- 远端工作目录不存在时，先在 `/` 或 `/tmp` 下创建用户确认的目录再切换过去；不要为绕过问题修改连接配置。
 
 ## 流程
 
-1. 勘察：把 `survey.sh` 内容作为 command 发给节点（cwd 用 `/`）。看输出里的：
+1. 勘察：在节点上执行 `survey.sh`（如 `ssh <host> 'cd / && bash -s' < survey.sh`）。看输出里的：
    - `BLANK_DISK=` 可格式化的空白盘；`USED_DISK=` 有数据迹象的盘，只报告，不碰。
    - `SUDO=`：不是 nopasswd 就停下来问用户。
    - `DOCKER_*`、`DAEMON_JSON`：已装的 docker 版本、data-root、已有容器数。

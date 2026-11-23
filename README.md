@@ -1,6 +1,6 @@
 # dcu_skill
 
-Hygon DCU 节点部署、推理排障和实验评测的 agent skill 集合（Claude Code / Codex 通用）；`dcu_skill` 本身不是一个 skill。PD 部署支持用户提供的 SSH、跳板机、Ansible、Kubernetes、remote-linux MCP 等连接方式；节点初始化与 aider benchmark 当前通过 [remote-linux MCP](https://github.com/GuIIWen/remote-mcp) 操作远端 Linux 节点。
+Hygon DCU 节点部署、推理排障和实验评测的 agent skill 集合（Claude Code / Codex 通用）；`dcu_skill` 本身不是一个 skill。需要操作远端节点的 skill 都通过用户提供的连接适配器执行（SSH、跳板机、Ansible、Kubernetes exec/cp、[remote-linux MCP](https://github.com/GuIIWen/remote-mcp) 或人工执行），不要求安装特定工具。
 
 `sglang-pd-deploy` 以内部 `das/SkillHub` 的 `skills/sglang-pd-deploy/` 为主版本，本目录以其运行文件为基础，并同步本地的 Mooncake Store 独立开关。PD 通用版本在 SkillHub 维护，`skill-card.md` 等目录注册元数据由 SkillHub 管理。其余 skill 在本仓库维护。
 
@@ -10,18 +10,19 @@ Hygon DCU 节点部署、推理排障和实验评测的 agent skill 集合（Cla
 | [deploy/claude-mem-observer-ops/](deploy/claude-mem-observer-ops) | claude-mem-observer-ops | 检查 claude-mem observer、延迟批处理和经授权的历史队列恢复 |
 | [`inference/sglang-pd-deploy/`](inference/sglang-pd-deploy) | `sglang-pd-deploy` | 在节点上部署 sglang PD 分离推理服务（xPyD + mooncake + sglang_router） |
 | [`inference/precision-triage/`](inference/precision-triage) | `precision-triage` | 精度问题定性、固定输入重放与路径核验，含 DCU/NV、版本和参数分支对照 |
+| [`inference/prefix-cache-probe/`](inference/prefix-cache-probe) | `prefix-cache-probe` | 在 OpenAI 兼容端点上探测前缀缓存行为，支持多端点对照 |
 | [`eval/aider-benchmark/`](eval/aider-benchmark) | `aider-benchmark` | 在容器里安装并运行 aider polyglot benchmark，对接 OpenAI 兼容的 sglang 服务；含参数配置、结果汇总、重复循环的单请求复现 |
 | [`eval/swe-bench-run/`](eval/swe-bench-run) | `swe-bench-run` | SWE-bench Pro V2 / Harbor 环境准备、镜像站映射与批量下载、agent/网关组合、测试运行与验收 |
 | [`eval/experiment-manifest/`](eval/experiment-manifest) | `experiment-manifest` | 记录本轮实际运行条件、证据位置和对照限制 |
 | [`eval/regression-evidence/`](eval/regression-evidence) | `regression-evidence` | 核验目标路径触发和断言证据，区分通过、失败与不可判定 |
-| [`eval/token-ledger/`](eval/token-ledger) | `token-ledger` | 从请求记录统计 Token、缓存、重试及覆盖缺口 |
+| [`eval/token-ledger/`](eval/token-ledger) | `token-ledger` | 从请求记录统计 Token、缓存、重试及覆盖缺口；含 Claude Code 轨迹适配器和前缀缺口分解 |
 
 做 DCU 精度对照时，从 [DCU/HCU 专项参考](inference/precision-triage/references/dcu-hcu.md) 选首轮最小对照。只有需要额外整理运行条件、验收证据或用量时，才选用对应的通用 skill。四个包都支持独立安装；可直接填写[定位记录](inference/precision-triage/assets/diagnosis-template.md)、[精度报告](eval/experiment-manifest/assets/accuracy-template.md)或[性能报告](eval/experiment-manifest/assets/performance-template.md)。
 
 ## 前置依赖
 
-- PD 部署：提供能执行目标命令、上传文件、读取日志和退出码的连接适配器，不要求安装特定 MCP。连接凭据由适配器管理。
-- node-setup / aider-benchmark：本机已部署并启动 remote-linux MCP daemon（`remote-linux-mcp` skill 在 remote-mcp 仓库中），会话里能用 `exec`、`write_file`、`read_file`、`list_hosts`。
+- PD 部署、node-setup、aider-benchmark：提供能执行目标命令、上传文件、读取日志和退出码的连接适配器，不要求安装特定 MCP。连接凭据由适配器管理。选用 remote-linux MCP 时，其安装见 remote-mcp 仓库的 `remote-linux-mcp` skill。
+- prefix-cache-probe、token-ledger 脚本：Python >= 3.8，只用标准库。
 - 节点初始化和推理部署：Ubuntu + 海光 DCU + docker CE。
 - SWE-bench：使用现有 SSH/远端连接；执行节点的 Python、Docker/Modal 和 Harbor 要求见 [环境准备](eval/swe-bench-run/references/harbor-setup.md)，评测执行节点不要求有 DCU。
 - `inference/sglang-pd-deploy/scripts/render.py` 需要本机 Python >= 3.11，可使用已有虚拟环境。
@@ -104,6 +105,26 @@ python inference/sglang-pd-deploy/scripts/render.py deploy.toml      # 生成 pl
 - 服务只在容器内运行；未经确认不执行任何写操作，不删容器，不动 docker 配置。
 - 可切换的只有模型（`[model]`）和 sglang 版本（`[image]`）；模板默认值是 DeepSeek-V4-Flash + sglang 0.5.18，换模型后 env / args 需自行调整。
 - 局限：仅支持 sglang PD 分离、单机实例（每个实例在一台节点内），多机 TP / EP 暂不支持。
+
+## inference/prefix-cache-probe（prefix-cache-probe）：前缀缓存探针
+
+流程：确认端点可用且已授权 → 预览计划 → `--execute` 发送 → 读对照表。用例：重复、追加、中途截断、复用生成 token、多轮会话。
+
+| 文件 | 说明 |
+|---|---|
+| `inference/prefix-cache-probe/SKILL.md` | 用途、执行前检查、解读和交付 |
+| `inference/prefix-cache-probe/scripts/cache_probe.py` | 探针脚本，chat/completions 两种接口，默认预览，加 `--execute` 发送 |
+| `inference/prefix-cache-probe/references/cases.md` | 历史观测，不作为判定依据 |
+| `inference/prefix-cache-probe/agents/openai.yaml` | skill 展示信息与调用提示 |
+
+要点：
+
+- 默认参数下每个端点约 20 次请求；共享服务上不要加大批量。
+- `--page` 按引擎的 page/block 大小设置；`cached_tokens` 缺失记为 UNKNOWN，不当 0。
+- 结论只适用于本次的 page、api、模板和版本；区分引擎行为和模板行为时用 `--api completions` 对照。
+- 离线轨迹的未缓存输入分解用 token-ledger 的 `prefix_gap.py`。
+
+测试可在 skill 目录运行 `python -B -m unittest discover -s scripts/tests -v`，使用本地假服务，不访问网络。
 
 ## eval/aider-benchmark（aider-benchmark）：aider polyglot benchmark 的安装与测试
 

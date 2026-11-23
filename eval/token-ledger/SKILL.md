@@ -12,3 +12,5 @@ description: 从请求记录统计 Token 用量与缓存，区分真实重试、
 3. 交付逐请求记录、汇总及覆盖缺口。没有完整请求或任务清单时，只报告日志覆盖范围。比较时明确群组、配对依据和分母；条件不齐时可以描述差异，归因留待确认。
 
 可用现有工具处理；需要标准字段、计算口径或批量汇总脚本时查阅[账本约定](references/ledger-contract.md)。
+
+Claude Code 轨迹可用现成适配器 `scripts/adapt_claude_code.py` 转成标准记录，再交给 `scripts/ledger.py`。多轮会话的未缓存输入可用 `scripts/prefix_gap.py` 分解为首次调用、新增内容和前缀缺口，`--page` 按引擎的 page/block 大小设置。其它 agent 和网关按[账本约定](references/ledger-contract.md)写适配器。
