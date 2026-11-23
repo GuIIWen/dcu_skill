@@ -7,7 +7,6 @@ Hygon DCU 节点部署、推理排障和实验评测的 agent skill 集合（Cla
 | 目录 | skill 名 | 作用 |
 |---|---|---|
 | [`deploy/node-setup/`](deploy/node-setup) | `node-setup` | 全新 GPU/DCU 节点初始化：勘察、挂盘、装 docker、装海光 DCU 驱动 |
-| [deploy/claude-mem-observer-ops/](deploy/claude-mem-observer-ops) | claude-mem-observer-ops | 检查 claude-mem observer、延迟批处理和经授权的历史队列恢复 |
 | [`inference/sglang-pd-deploy/`](inference/sglang-pd-deploy) | `sglang-pd-deploy` | 在节点上部署 sglang PD 分离推理服务（xPyD + mooncake + sglang_router） |
 | [`inference/precision-triage/`](inference/precision-triage) | `precision-triage` | 精度问题定性、固定输入重放与路径核验，含 DCU/NV、版本和参数分支对照 |
 | [`inference/prefix-cache-probe/`](inference/prefix-cache-probe) | `prefix-cache-probe` | 在 OpenAI 兼容端点上探测前缀缓存行为，支持多端点对照 |
@@ -45,16 +44,6 @@ done
 升级前备份已有同名包。旧版 PD 包根目录的 `render.py`、`deploy.example.toml`、`deepep-config.json` 已迁到 `scripts/` 和 `assets/`；新文件复制完整后再移除这三个旧文件。若以前装在 `~/.codex/skills`，选定一个 Codex 安装位置并迁移或更新，避免同名包保留不同版本。
 
 之后直接用自然语言触发，例如“初始化这台新节点”“按 deploy.toml 部署 sglang 1P1D”。
-
-## deploy/claude-mem-observer-ops
-
-用于检查本地 worker、SQLite outbox 和批处理审计记录。历史 parked 消息只有在用户明确要求时才恢复；脚本会先校验数量、载荷和数据库备份，再将消息置为 released，由 patched worker 按正常归属和事务流程处理。
-
-| 文件 | 说明 |
-|---|---|
-| SKILL.md | 运维边界、状态模型和恢复流程 |
-| references/recovery.md | outbox 状态、Windows worker 命令和恢复不变量 |
-| scripts/replay_parked_outbox.py | 带数量保护和 SQLite 备份的受控恢复脚本 |
 
 ## deploy/node-setup（node-setup）：节点初始化
 
