@@ -2,7 +2,7 @@
 
 Hygon DCU 节点初始化、SGLang PD 推理部署、精度排障与实验评测的 Agent Skill 套件（Claude Code / Codex 通用）；`dcu_skill` 本身不是单个 skill，而是按工作流组织的独立技能包集合。需要操作远端节点的 skill 均通过用户提供的连接适配器执行（SSH、跳板机、Ansible、Kubernetes exec/cp、[remote-linux MCP](https://github.com/GuIIWen/remote-mcp) 或人工执行），不要求安装特定工具。
 
-`sglang-pd-deploy` 以内部 `das/SkillHub` 的 `skills/sglang-pd-deploy/` 为主版本，本目录以其运行文件为基础，补充本地的 Mooncake Store 独立开关、单机实例校验拦截与离线单测。其余 8 个 skill 在本仓库维护。
+`sglang-pd-deploy` 以内部 `das/SkillHub` 的 `skills/sglang-pd-deploy/` 为主版本，本目录以其运行文件为基础，补充本地的 Mooncake Store 独立开关、TBO 解耦与 PD 参数耦合校验、单机实例校验拦截及离线单测。其余 8 个 skill 在本仓库维护。
 
 ## 技能总览
 

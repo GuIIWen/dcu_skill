@@ -735,7 +735,7 @@ def load(toml_path: Path, params_path=None):
                 )
     if cfg.instances and not errors and not cfg.validated_scenario:
         cfg.scenario_warning = (f"当前场景（{describe_scenario(cfg)}）与文档验证场景（单节点 {VALIDATED_CARDS} 卡/实例）"
-                                f"不同：env/args 中的调优参数未在该场景验证过，起不来时按 SKILL.md 排障表查 cookbook。")
+                                f"不同：env/args 中的调优参数未在该场景验证过，起不来时按 references/troubleshooting.md 查 cookbook。")
         warnings.insert(0, cfg.scenario_warning)
     return cfg, errors, warnings
 
