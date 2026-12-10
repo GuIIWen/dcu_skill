@@ -10,7 +10,7 @@ Hygon DCU 节点初始化、SGLang PD 推理部署、精度排障与实验评测
 |---|---|---|---|---|
 | [`deploy/node-setup/`](deploy/node-setup) | `node-setup` | `dcu` | ✅ | 全新 Ubuntu + DCU 节点初始化：勘察、挂盘、装 docker、装海光 DCU 驱动 |
 | [`inference/sglang-pd-deploy/`](inference/sglang-pd-deploy) | `sglang-pd-deploy` | `dcu` | ✅ | 部署、重启、停止与验收 SGLang PD 分离推理服务（xPyD + Mooncake + sglang_router） |
-| [`inference/precision-triage/`](inference/precision-triage) | `precision-triage` | `dcu` / `generic` | — | 精度问题定性、固定输入重放与路径核验，含 DCU/NV、版本和参数分支对照 |
+| [`inference/precision-triage/`](inference/precision-triage) | `precision-triage` | `dcu` / `generic` | — | 精度问题定性、固定输入重放、契约与路径核验及归层定责，含跨平台/跨仓库与参数分支对照 |
 | [`inference/prefix-cache-probe/`](inference/prefix-cache-probe) | `prefix-cache-probe` | `eval` / `generic` | ✅ | 在 OpenAI 兼容端点上探测前缀缓存行为，支持 `--from-plan` 直读 PD 计划与多端点对照 |
 | [`eval/aider-benchmark/`](eval/aider-benchmark) | `aider-benchmark` | `eval` / `generic` | ✅ | 在容器内搭建并运行 aider polyglot benchmark，含参数模板、结果汇总与单请求循环复现 |
 | [`eval/swe-bench-run/`](eval/swe-bench-run) | `swe-bench-run` | `eval` / `generic` | ✅ | SWE-bench Pro V2 / Harbor 环境准备、镜像站映射与批量下载、agent/网关组合与验收 |
@@ -123,15 +123,15 @@ python inference/sglang-pd-deploy/scripts/render.py deploy.toml
 
 ## inference/precision-triage（`precision-triage`）：精度问题定性与定位
 
-流程：从单条异常样本入手 → 区分外部配置/服务/解析/正常波动与计算正确性异常（`EXTERNAL` / `COMPUTE_EVIDENCE` / `UNRESOLVED` / `WITHIN_MEASURED_VARIATION`）→ 固定输入重放 → 证明实际执行路径 → 定位首个分歧 → 单变量验证与分层验收。
+流程：从单条异常样本入手 → 区分外部配置/服务/解析/正常波动与计算正确性异常（`EXTERNAL` / `COMPUTE_EVIDENCE` / `UNRESOLVED` / `WITHIN_MEASURED_VARIATION`）→ 固定输入重放 → 证明实际路径与写回契约 → 定位首个分歧 → 单变量验证、归层定责与分层验收。
 
 | 文件 | 说明 |
 |---|---|
 | [SKILL.md](inference/precision-triage/SKILL.md) | 入口分流、计算定位六步法与最小交付标准 |
 | [references/dcu-hcu.md](inference/precision-triage/references/dcu-hcu.md) | Hygon DCU/HCU 专项：最小运行信息、厂商私有路径、融合开关二分与工具选择 |
-| [references/cross-platform-parity.md](inference/precision-triage/references/cross-platform-parity.md) | DCU/NV 等跨平台对照准入与条件对齐 |
+| [references/cross-platform-parity.md](inference/precision-triage/references/cross-platform-parity.md) | DCU/NV 等跨平台对照准入、条件对齐与跨生态/跨仓库源码溯源 |
 | [references/parameter-effects.md](inference/precision-triage/references/parameter-effects.md) | 部署与生成参数反查方法 |
-| [references/replay-and-comparison.md](inference/precision-triage/references/replay-and-comparison.md) | 固定输入重放、logits/张量误差口径与比较方法 |
+| [references/replay-and-comparison.md](inference/precision-triage/references/replay-and-comparison.md) | 固定输入重放、写回/别名契约探针、logits/张量误差口径与比较方法 |
 | [references/case-evidence.md](inference/precision-triage/references/case-evidence.md) | 历史案例线索与结论边界 |
 | [assets/diagnosis-template.md](inference/precision-triage/assets/diagnosis-template.md) | 可按需删减的精度定位记录模板 |
 | `agents/openai.yaml` | skill 展示信息与调用提示 |
