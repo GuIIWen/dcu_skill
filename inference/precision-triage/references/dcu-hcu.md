@@ -30,6 +30,8 @@ HIP 版 PyTorch 也使用 torch.cuda API，名称本身不证明是 NVIDIA。dev
 - 同一 gfx 名称不代表另一张卡、另一 DTK 或编译产物等价；gfx936 与 gfx938 的代码对象、wave 与 dispatch 不混用结论。
 - 修改 Python/JIT 源码后，进程是否加载新路径；查 so、JIT 依赖哈希和有限次入口计数。按必要条件重启，不能靠清缓存掩盖加载问题。
 - eager/graph、prefill/decode/verify、TP/DP/EP 不同路径分别是否触发。启动日志与真实请求阶段都要能对应到本轮运行。
+- 核查同时承接训练（autograd）与推理框架调用的二合一厂商算子包装层：按输入条件分流时是否静默丢弃 `out=`、状态标志或改变返回值元数；若框架插件中已有针对同一接口的绕路 wrapper/hack，将其作为底层契约分叉线索一并核对。
+- 区分 Python 接口适配层缺陷与底层 C++/HIP kernel 能力缺陷（先看同文件其他分支是否已用目标参数调用同一底层 kernel），避免把包装层漏传误判为底层算子不支持。
 
 ## 后端与融合开关实验
 
