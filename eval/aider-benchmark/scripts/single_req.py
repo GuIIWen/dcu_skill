@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Single streaming chat/completions request with progress logging; stdlib only.
 
-Useful for reproducing runaway thinking/repeat loops on an OpenAI-compatible endpoint
-without hardcoding a specific model, auth token, or engine-specific field.
+NOTE: Sends a live HTTP streaming request by default; pass --preview first to inspect the resolved payload without sending.
+Exit codes: 0 = stream completed normally, 1 = HTTP/SSE/stream error, 2 = invalid CLI/input/env.
 """
 import argparse
 import json
@@ -113,6 +113,7 @@ def main(argv=None):
     finish = None
     usage = None
     err = None
+    saw_done = False
 
     with (
         prog_path.open("w", encoding="utf-8", newline="\n") as prog,
@@ -133,19 +134,33 @@ def main(argv=None):
         try:
             http_req = urllib.request.Request(args.url, json.dumps(req).encode("utf-8"), headers)
             with urllib.request.urlopen(http_req, timeout=args.timeout) as resp:
+                non_sse_lines = []
                 for raw in resp:
                     if time.time() - t0 > args.timeout:
                         err = f"client timeout {args.timeout}s"
                         break
                     line = raw.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
                     if not line.startswith("data:"):
+                        if not line.startswith(":"):
+                            non_sse_lines.append(line)
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        saw_done = True
                         break
                     payload = json.loads(data)
+                    if not isinstance(payload, dict):
+                        err = "SSE payload is not a JSON object"
+                        break
+                    if payload.get("error"):
+                        err = "SSE error: " + json.dumps(payload["error"], ensure_ascii=False)[:200]
+                        break
                     usage = payload.get("usage") or usage
                     for ch in payload.get("choices") or ():
+                        if not isinstance(ch, dict):
+                            continue
                         dl = ch.get("delta") or {}
                         rc = dl.get("reasoning_content")
                         if rc:
@@ -163,6 +178,16 @@ def main(argv=None):
                             content.flush()
                         finish = ch.get("finish_reason") or finish
                     st["chunks"] += 1
+                if err is None and st["chunks"] == 0 and non_sse_lines:
+                    raw_body = "\n".join(non_sse_lines)
+                    try:
+                        obj = json.loads(raw_body)
+                        if isinstance(obj, dict) and obj.get("error"):
+                            err = "API error: " + json.dumps(obj["error"], ensure_ascii=False)[:200]
+                        else:
+                            err = "unexpected non-SSE response body"
+                    except ValueError:
+                        err = f"unexpected non-SSE response: {raw_body[:160]}"
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")[:200]
             err = f"HTTP {exc.code}: {body}"
@@ -175,9 +200,18 @@ def main(argv=None):
             prog.write("%.0f\t%d\t%d\t%d\t(end)\n" % (el, st["chunks"], st["rchars"], st["cchars"]))
             prog.flush()
 
+    if err is None:
+        if st["chunks"] == 0:
+            err = "empty response stream (0 chunks)"
+        elif not saw_done and finish is None:
+            err = "truncated stream (missing [DONE] and finish_reason)"
+        elif st["rchars"] == 0 and st["cchars"] == 0:
+            err = "empty assistant output (0 reasoning and 0 content chars)"
+
     summary = {
         "model": req["model"],
         "finish_reason": finish,
+        "saw_done": saw_done,
         "error": err,
         "elapsed_s": round(el, 1),
         "first_chunk_s": st["first"],

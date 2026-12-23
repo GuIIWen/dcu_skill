@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import ipaddress
 import json
 import re
 import shlex
@@ -26,14 +28,38 @@ DEEPEP_DEFAULT = SKILL_DIR / "assets" / "deepep-config.json"
 ROLES = ("prefill", "decode")
 PULL_POLICIES = ("if_not_present", "always", "never")
 ON_CONFLICTS = ("reuse", "abort", "recreate")
+SCENARIO_PURPOSES = ("target", "smoke")
+SCENARIO_CONCURRENCY_SCOPES = ("per_role", "per_instance")
+ALLOWED_PD_MISMATCH_FIELDS = ("context-length", "kv-cache-dtype")
+MAX_SCENARIO_LIMIT = 10_000_000
+DEFAULT_LONG_CTX_BASELINE = 262144
+SCALAR_CHECKED_ARGS = (
+    "context-length", "kv-cache-dtype", "max-running-requests",
+    "cuda-graph-max-bs", "cuda-graph-max-bs-decode",
+)
+BOOL_FLAG_ARGS = {
+    "trust-remote-code", "disable-flashinfer-autotune", "skip-server-warmup",
+    "disable-cuda-graph", "enable-cache-report", "enable-metrics",
+    "enable-prefill-cp", "enable-dp-attention", "enable-dp-lm-head",
+    "enable-hierarchical-cache", "enable-two-batch-overlap",
+    "disable-radix-cache", "disaggregation-decode-enable-radix-cache",
+    "disaggregation-decode-enable-offload-kvcache",
+    "enable-unified-cache-external-linker",
+}
 KNOWN_SECTIONS = {"deploy", "nodes", "network", "image", "container", "model", "run",
                   "mooncake", "router", "prefill", "decode", "env", "args", "features",
-                  "topology", "ports"}
+                  "topology", "ports", "scenario"}
 TOPOLOGY_KEYS = {"prefill", "decode", "prefill_cards", "decode_cards", "cards_per_node", "nodes"}
 CARDS_TOKEN = "@cards"
-PARAMS_TOP_KEYS = ("_readme", "features", "env", "args", "instances", "mooncake", "router",
+PARAMS_TOP_KEYS = ("_readme", "render_id", "features", "env", "args", "instances", "mooncake", "router",
                    "derived", "resolved", "feature_policy")
-PARAMS_IGNORED = ("_readme", "derived", "resolved", "feature_policy")
+PARAMS_IGNORED = ("_readme", "render_id", "derived", "resolved", "feature_policy")
+SHELL_META_RE = re.compile(r'[\r\n\x00\t$`"\'\\;|&<>()]')
+ROUTER_PROTECTED_ARGS = ("port", "p", "host", "h", "prefill", "decode", "prefill-policy", "pd-disaggregation")
+MOONCAKE_PROTECTED_ARGS = (
+    "rpc-port", "http-metadata-server-port", "http-metadata-server-host", "enable-http-metadata-server",
+)
+CONTAINER_PROTECTED_ARGS = ("name", "network", "net", "privileged", "entrypoint")
 PARAMS_README = ("可修改 features / env / args / instances；features.hicache / mooncake / mtp 默认 true；"
                  "mooncake 仅控制 HiCache 的 L3 Store，依赖 hicache；关闭 mooncake 保留 CPU HiCache 和 PD 传输。"
                  "值 true=开关，false=删除该参数，\"@cards\"=实例总卡数。"
@@ -103,13 +129,23 @@ FEATURE_ENV_KEYS = {
     ),
 }
 
-NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 ARG_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+ASCII_INT_RE = re.compile(r"[+-]?[0-9]+")
 SEGMENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(GB|GiB|MB|MiB|TB|TiB)", re.I)
 HEX_ID_RE = re.compile(r"[0-9a-fA-F]{12,64}")
 
 q = shlex.quote
+
+
+def _safe_comment(s: str) -> str:
+    return re.sub(r"[\r\n\x00-\x1f]+", " ", str(s)).strip()
+
+
+def _url_host(ip: str) -> str:
+    return f"[{ip}]" if ":" in ip else ip
 
 
 # ───────────────────────── 数据结构 ─────────────────────────
@@ -205,6 +241,11 @@ class Config:
     dist_base: int = 10749
     mode: str = ""             # "topology" | "explicit"
     scenario_warning: str = ""
+    scenario_purpose: str = "undeclared"      # "undeclared" | "target" | "smoke"
+    min_context_length: int | None = None
+    target_concurrency: int | None = None
+    target_concurrency_scope: str = "per_role"
+    allow_pd_mismatch: list = field(default_factory=list)
     params_src: str = ""       # --params 文件的绝对路径；空 = 未使用
     features: dict = field(default_factory=lambda: {name: True for name in FEATURE_NAMES})
     role_env: dict = field(default_factory=dict)    # 有效值（false 已删除、键已规范化）
@@ -289,11 +330,16 @@ def is_int(v) -> bool:
 
 
 def to_int(v):
-    """int 或纯数字字符串 -> int，其余 None。"""
+    """int 或纯 ASCII 整数字符串 -> int，其余 None。"""
     if is_int(v):
         return v
-    if isinstance(v, str) and v.strip().isdigit():
-        return int(v.strip())
+    if isinstance(v, str):
+        s = v.strip()
+        if ASCII_INT_RE.fullmatch(s):
+            try:
+                return int(s)
+            except ValueError:
+                return None
     return None
 
 
@@ -342,6 +388,10 @@ def _abs_posix(v: str, path: str, errors) -> str:
         errors.append(f"{path} 必须是 Linux 绝对路径（以 / 开头）: {v!r}")
     elif ":" in v:
         errors.append(f"{path} 不能含 ':'（会破坏 docker -v）: {v!r}")
+    if SHELL_META_RE.search(v):
+        errors.append(f"{path} 不能含 Shell 展开/元字符或控制字符: {v!r}")
+    if ".." in PurePosixPath(v).parts:
+        errors.append(f"{path} 不能含 '..' 路径段: {v!r}")
     return v.rstrip("/") or "/"
 
 
@@ -362,6 +412,14 @@ def _norm_kv(tbl, where, kind, errors) -> dict:
             if isinstance(v, (dict, list)) or v is None:
                 errors.append(f"{where}: {k} 的值必须是标量")
                 continue
+            if any(ch in str(v) for ch in ("\r", "\n", "\x00")):
+                errors.append(f"{where}: {k} 的值不能含控制字符")
+                continue
+            if k == "ROCSHMEM_IB_GID_INDEX":
+                sv = str(v).strip()
+                if not re.fullmatch(r"(?:0|[1-9][0-9]*)", sv):
+                    errors.append(f"{where}: ROCSHMEM_IB_GID_INDEX 必须是非负十进制整数，当前: {v!r}")
+                    continue
         else:
             nk = k.lstrip("-")
             if not ARG_KEY_RE.fullmatch(nk):
@@ -373,6 +431,52 @@ def _norm_kv(tbl, where, kind, errors) -> dict:
             if isinstance(v, dict) or v is None:
                 errors.append(f"{where}: --{nk} 的值不支持表/空值")
                 continue
+            if nk in BOOL_FLAG_ARGS and not isinstance(v, bool):
+                errors.append(f"{where}: --{nk} 是布尔开关，必须是 true/false，当前: {v!r}")
+                continue
+            is_known_bool_flag = (
+                nk in BOOL_FLAG_ARGS
+                or nk.startswith(("enable-", "disable-", "skip-", "trust-", "allow-", "no-"))
+            )
+            if v is True and (nk in SCALAR_CHECKED_ARGS or not is_known_bool_flag):
+                errors.append(f"{where}: --{nk} 是值参数，不支持无值布尔开关 true")
+                continue
+            if isinstance(v, str):
+                if any(ch in v for ch in ("\r", "\n", "\x00")):
+                    errors.append(f"{where}: --{nk} 的值不能含控制字符")
+                    continue
+                sv = v.strip()
+                is_json_obj = False
+                if sv.startswith("{") and sv.endswith("}"):
+                    try:
+                        is_json_obj = isinstance(json.loads(sv), dict)
+                    except ValueError:
+                        is_json_obj = False
+                is_neg_num = bool(re.fullmatch(r"-[0-9]+(?:\.[0-9]+)?", sv))
+                if not is_json_obj and not is_neg_num and (sv.startswith("-") or re.search(r"\s--?[A-Za-z]", sv)):
+                    errors.append(f"{where}: --{nk} 标量值禁止以 '-' 开头或夹带额外 CLI 选项: {v!r}")
+                    continue
+            if isinstance(v, list):
+                if not v:
+                    errors.append(f"{where}: --{nk} 列表值不能为空")
+                    continue
+                bad_list = False
+                for elem in v:
+                    if isinstance(elem, (dict, list, bool)) or elem is None:
+                        errors.append(f"{where}: --{nk} 列表元素必须是标量，当前: {elem!r}")
+                        bad_list = True
+                        break
+                    s_elem = str(elem)
+                    if s_elem.startswith("-") or re.search(r"\s--?[A-Za-z]", s_elem):
+                        errors.append(f"{where}: --{nk} 列表元素禁止夹带额外 CLI 选项: {elem!r}")
+                        bad_list = True
+                        break
+                    if any(ch in s_elem for ch in ("\r", "\n", "\x00")):
+                        errors.append(f"{where}: --{nk} 列表元素不能含控制字符: {elem!r}")
+                        bad_list = True
+                        break
+                if bad_list:
+                    continue
             k = nk
         out[k] = v
     return out
@@ -528,11 +632,55 @@ def load(toml_path: Path, params_path=None):
 
     cfg.features = _feature_values(raw.get("features"), params, errors)
 
+    # scenario（可选：目标用途与最低场景门槛；省略时记 undeclared，不自动推定为已验证 target）
+    has_scenario = "scenario" in raw
+    scen = _table(raw, "scenario", "[scenario]", errors)
+    allowed_scen_keys = ("purpose", "min_context_length", "target_concurrency",
+                         "target_concurrency_scope", "allow_pd_mismatch")
+    for k in scen:
+        if k not in allowed_scen_keys:
+            errors.append(f"[scenario] 未知键 {k!r}（可用 {' / '.join(allowed_scen_keys)}）")
+    if has_scenario:
+        purpose = scen.get("purpose", "target")
+        if not isinstance(purpose, str) or purpose not in SCENARIO_PURPOSES:
+            errors.append(f"scenario.purpose 必须是 {'|'.join(SCENARIO_PURPOSES)}，当前: {purpose!r}")
+        else:
+            cfg.scenario_purpose = purpose
+    if "min_context_length" in scen:
+        mcl = scen["min_context_length"]
+        if not is_int(mcl) or not 1 <= mcl <= MAX_SCENARIO_LIMIT:
+            errors.append(f"scenario.min_context_length 必须是 1-{MAX_SCENARIO_LIMIT} 的整数，当前: {mcl!r}")
+        else:
+            cfg.min_context_length = mcl
+    if cfg.scenario_purpose == "target" and cfg.min_context_length is None:
+        errors.append("显式声明 [scenario] purpose='target' 时必须提供正整数 min_context_length（如 262144）")
+    if "target_concurrency" in scen:
+        tc = scen["target_concurrency"]
+        if not is_int(tc) or not 1 <= tc <= MAX_SCENARIO_LIMIT:
+            errors.append(f"scenario.target_concurrency 必须是 1-{MAX_SCENARIO_LIMIT} 的整数，当前: {tc!r}")
+        else:
+            cfg.target_concurrency = tc
+    if "target_concurrency_scope" in scen:
+        tcs = scen["target_concurrency_scope"]
+        if not isinstance(tcs, str) or tcs not in SCENARIO_CONCURRENCY_SCOPES:
+            errors.append(f"scenario.target_concurrency_scope 必须是 {'|'.join(SCENARIO_CONCURRENCY_SCOPES)}，当前: {tcs!r}")
+        else:
+            cfg.target_concurrency_scope = tcs
+    if "allow_pd_mismatch" in scen:
+        apms = _str_list(scen["allow_pd_mismatch"], "scenario.allow_pd_mismatch", errors)
+        bad_apms = [x for x in apms if x not in ALLOWED_PD_MISMATCH_FIELDS]
+        if bad_apms:
+            errors.append(
+                f"scenario.allow_pd_mismatch 含未知字段 {bad_apms}（仅允许 {' / '.join(ALLOWED_PD_MISMATCH_FIELDS)}）"
+            )
+        else:
+            cfg.allow_pd_mismatch = apms
+
     # deploy / image / container / model / run
     deploy = _table(raw, "deploy", "[deploy]", errors)
     cfg.prefix = _req_str(deploy.get("prefix"), "deploy.prefix", errors)
-    if cfg.prefix and not NAME_RE.fullmatch(cfg.prefix):
-        errors.append(f"deploy.prefix 只允许 [A-Za-z0-9_.-]，当前: {cfg.prefix!r}")
+    if cfg.prefix and (not NAME_RE.fullmatch(cfg.prefix) or cfg.prefix in (".", "..") or ".." in cfg.prefix):
+        errors.append(f"deploy.prefix 只允许首字符为字母数字的 [A-Za-z0-9_.-] 且禁止 '..'，当前: {cfg.prefix!r}")
 
     image = _table(raw, "image", "[image]", errors)
     cfg.image_ref = _req_str(image.get("ref"), "image.ref", errors)
@@ -556,7 +704,16 @@ def load(toml_path: Path, params_path=None):
         errors.append(f"container.on_conflict 必须是 {'|'.join(ON_CONFLICTS)}，当前: {cfg.on_conflict!r}")
 
     model = _table(raw, "model", "[model]", errors)
-    mdir = _req_str(model.get("dir"), "model.dir", errors).strip("/")
+    raw_mdir = _req_str(model.get("dir"), "model.dir", errors)
+    mdir = raw_mdir.strip("/")
+    if raw_mdir:
+        if raw_mdir.startswith("/"):
+            errors.append(f"model.dir 必须是相对 model_root 的子目录路径（不能以 '/' 开头）: {raw_mdir!r}")
+        if SHELL_META_RE.search(raw_mdir):
+            errors.append(f"model.dir 不能含 Shell 元字符或控制字符: {raw_mdir!r}")
+        parts = PurePosixPath(mdir).parts if mdir else ()
+        if any(p in (".", "..") for p in parts):
+            errors.append(f"model.dir 不能含 '.' 或 '..' 路径越界段: {raw_mdir!r}")
     cfg.model_dir = mdir
     if model.get("dir") and not mdir and "<" not in str(model.get("dir")):
         errors.append("model.dir 必填")
@@ -566,13 +723,21 @@ def load(toml_path: Path, params_path=None):
     if not isinstance(dc, str):
         errors.append("model.deepep_config 必须是字符串")
         dc = ""
-    if dc and not dc.startswith("/"):
-        errors.append(f"model.deepep_config 必须是容器内绝对路径: {dc!r}")
+    if dc:
+        dc = _abs_posix(dc, "model.deepep_config", errors)
     cfg.deepep_custom = dc
 
     run = _table(raw, "run", "[run]", errors)
-    cfg.startup_timeout_s = run.get("startup_timeout_s", 3600)
-    cfg.poll_interval_s = run.get("poll_interval_s", 30)
+    st_s = run.get("startup_timeout_s", 3600)
+    if not is_int(st_s) or not 1 <= st_s <= 86400:
+        errors.append(f"run.startup_timeout_s 必须是 1-86400 的整数，当前: {st_s!r}")
+    else:
+        cfg.startup_timeout_s = st_s
+    pi_s = run.get("poll_interval_s", 30)
+    if not is_int(pi_s) or not 1 <= pi_s <= 3600:
+        errors.append(f"run.poll_interval_s 必须是 1-3600 的整数，当前: {pi_s!r}")
+    else:
+        cfg.poll_interval_s = pi_s
     busy_pct = run.get("card_busy_mem_pct", 5)
     if isinstance(busy_pct, bool) or not isinstance(busy_pct, (int, float)) or not 0 <= busy_pct <= 100:
         errors.append(f"run.card_busy_mem_pct 必须是 0-100 的数字，当前: {busy_pct!r}")
@@ -613,13 +778,42 @@ def load(toml_path: Path, params_path=None):
     nodes_raw = _table(raw, "nodes", "[nodes]", errors)
     if not nodes_raw:
         errors.append("至少需要定义 1 个 [nodes.<别名>]")
+    seen_targets: dict[str, str] = {}
+    seen_ips: dict[str, str] = {}
     for alias, nd in nodes_raw.items():
         path = f"nodes.{alias}"
+        if (not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias)
+                or alias in (".", "..") or ".." in alias):
+            errors.append(f"节点别名非法（只允许首字符为字母数字的 [A-Za-z0-9_.-] 且禁止 '..' / 换行）: {alias!r}")
+            continue
         if not isinstance(nd, dict):
             errors.append(f"{path} 必须是表")
             continue
         target = _req_str(nd.get("target"), f"{path}.target", errors)
         ip = _req_str(nd.get("ip"), f"{path}.ip", errors)
+        if target:
+            if any(ch in target for ch in ("\r", "\n", "\x00")):
+                errors.append(f"{path}.target 不能含控制字符: {target!r}")
+            elif target in seen_targets:
+                errors.append(f"节点 {alias} 与 {seen_targets[target]} 重复指向同一 target={target!r}，可能绕过物理宿主机卡/端口冲突检查")
+            else:
+                seen_targets[target] = alias
+        if ip:
+            if "%" in ip or any(ch.isspace() or ch == "\x00" for ch in ip):
+                errors.append(f"{path}.ip 不允许包含 scope(%) 或空白字符，当前: {ip!r}")
+                norm_ip = ""
+            else:
+                try:
+                    norm_ip = str(ipaddress.ip_address(ip))
+                except ValueError:
+                    errors.append(f"{path}.ip 必须是合法 IPv4/IPv6 地址，当前: {ip!r}")
+                    norm_ip = ""
+            if norm_ip:
+                if norm_ip in seen_ips:
+                    errors.append(f"节点 {alias} 与 {seen_ips[norm_ip]} 重复使用同一业务 IP={norm_ip!r}，可能指向同一物理宿主机")
+                else:
+                    seen_ips[norm_ip] = alias
+                    ip = norm_ip
         nn = nd.get("network", {})
         if not isinstance(nn, dict):
             errors.append(f"{path}.network 必须是表")
@@ -719,6 +913,10 @@ def load(toml_path: Path, params_path=None):
     _check_dist_init_ranges(cfg, errors)
     _check_parallel(cfg, errors)
     _check_param_couplings(cfg, errors, warnings)
+    _check_scenario_constraints(cfg, errors, warnings)
+    _check_extra_args(cfg, errors)
+    if not errors:
+        _check_final_argv(cfg, errors)
 
     # 提示类告警
     for a in cfg.unused_nodes:
@@ -1073,6 +1271,206 @@ def _check_param_couplings(cfg: Config, errors: list, warnings: list):
             )
 
 
+def _check_scenario_constraints(cfg: Config, errors: list, warnings: list):
+    """检查目标场景门槛（context-length、并发/抓图边界与 P/D 一致性），防止静默降配跑无效测试。"""
+    if not cfg.instances:
+        return
+
+    if cfg.scenario_purpose == "smoke":
+        warnings.append("当前 [scenario] purpose=smoke：仅适用于拉起冒烟或排障，不得用于正式性能/长上下文评测结论")
+
+    ctx_by_role: dict[str, set] = {}
+    kv_by_role: dict[str, set] = {}
+    mrr_by_role: dict[str, list[int]] = {}
+    role_counts = {r: sum(1 for i in cfg.instances if i.role == r) for r in ROLES}
+
+    for i in cfg.instances:
+        for sk in SCALAR_CHECKED_ARGS:
+            if sk in i.args and isinstance(i.args[sk], (list, dict)):
+                errors.append(f"{i.name}: --{sk} 必须是标量值，当前: {i.args[sk]!r}")
+        ctx_raw = i.args.get("context-length")
+        ctx = to_int(ctx_raw)
+        if ctx_raw is not None and ctx is None:
+            errors.append(f"{i.name}: --context-length 必须是正整数，当前: {ctx_raw!r}")
+        elif ctx is not None and ctx <= 0:
+            errors.append(f"{i.name}: --context-length 必须是正整数，当前: {ctx}")
+        ctx_by_role.setdefault(i.role, set()).add(ctx)
+
+        ps_raw = i.args.get("page-size")
+        if ps_raw is not None:
+            if type(ps_raw) is not int or ps_raw <= 0:
+                errors.append(f"{i.name}: --page-size 必须是正整数（不可加引号或传列表），当前: {ps_raw!r}")
+
+        kv_raw = i.args.get("kv-cache-dtype")
+        if not isinstance(kv_raw, (list, dict)):
+            kv_by_role.setdefault(i.role, set()).add(kv_raw)
+
+        if cfg.min_context_length is not None:
+            if ctx is None:
+                msg = (f"{i.name}: 未显式设置 context-length，无法验证是否满足 "
+                       f"scenario.min_context_length={cfg.min_context_length}")
+                if cfg.scenario_purpose == "target":
+                    errors.append(msg)
+                else:
+                    warnings.append(msg)
+            elif ctx < cfg.min_context_length:
+                msg = (f"{i.name}: context-length={ctx} 低于目标门槛 "
+                       f"scenario.min_context_length={cfg.min_context_length}")
+                if cfg.scenario_purpose == "target":
+                    errors.append(msg + "（正式场景禁止降配；若仅为短上下文冒烟，请显式设 [scenario] purpose='smoke'）")
+                else:
+                    warnings.append(msg + "（已标为 smoke 降配冒烟，不可作为正式场景结论）")
+        elif cfg.scenario_purpose == "undeclared":
+            if ctx is None:
+                warnings.append(f"{i.name}: 未显式设置 context-length 且未声明 [scenario]，正式测试前请核对有效上下文门槛")
+            elif ctx < DEFAULT_LONG_CTX_BASELINE:
+                warnings.append(
+                    f"{i.name}: context-length={ctx} 低于模板默认长上下文基线 {DEFAULT_LONG_CTX_BASELINE}，"
+                    "请确认该上限对目标测试有意义；若仅为短上下文冒烟，建议在 [scenario] 中显式标注 purpose='smoke'"
+                )
+
+        mrr_raw = i.args.get("max-running-requests")
+        mrr = to_int(mrr_raw)
+        if mrr_raw is not None and (mrr is None or mrr <= 0):
+            errors.append(f"{i.name}: --max-running-requests 必须是正整数，当前: {mrr_raw!r}")
+        elif mrr is not None:
+            mrr_by_role.setdefault(i.role, []).append(mrr)
+
+        if cfg.target_concurrency is not None:
+            rcnt = max(1, role_counts.get(i.role, 1))
+            per_inst_target = (
+                cfg.target_concurrency
+                if cfg.target_concurrency_scope == "per_instance"
+                else (cfg.target_concurrency + rcnt - 1) // rcnt
+            )
+            if cfg.target_concurrency_scope == "per_instance":
+                if mrr is None:
+                    msg = f"{i.name}: 未设置 max-running-requests，无法验证单实例并发门槛 {per_inst_target}"
+                    (errors if cfg.scenario_purpose == "target" else warnings).append(msg)
+                elif mrr < per_inst_target:
+                    msg = f"{i.name}: max-running-requests={mrr} 小于单实例目标并发 scenario.target_concurrency={per_inst_target}"
+                    (errors if cfg.scenario_purpose == "target" else warnings).append(msg)
+            cg_key = "cuda-graph-max-bs-decode" if (i.role == "decode" and "cuda-graph-max-bs-decode" in i.args) else "cuda-graph-max-bs"
+            cg_raw = i.args.get(cg_key)
+            cg = to_int(cg_raw)
+            if cg_raw is not None and (cg is None or cg <= 0):
+                errors.append(f"{i.name}: --{cg_key} 必须是正整数，当前: {cg_raw!r}")
+            elif cg is not None and not i.args.get("disable-cuda-graph") and cg < per_inst_target:
+                warnings.append(
+                    f"{i.name}: {cg_key}={cg} 小于按 {cfg.target_concurrency_scope} 换算的单实例目标批大小 {per_inst_target}，"
+                    "高并发可能掉出 CUDA Graph 退回 eager"
+                )
+
+    if cfg.target_concurrency is not None and cfg.target_concurrency_scope == "per_role":
+        for role in ROLES:
+            rcnt = role_counts.get(role, 0)
+            if rcnt <= 0:
+                continue
+            vals = mrr_by_role.get(role, [])
+            if len(vals) < rcnt:
+                msg = (f"{role} 角色部分实例未设置 max-running-requests（{len(vals)}/{rcnt}），"
+                       f"无法验证角色总并发门槛 scenario.target_concurrency={cfg.target_concurrency}")
+                (errors if cfg.scenario_purpose == "target" else warnings).append(msg)
+            elif sum(vals) < cfg.target_concurrency:
+                msg = (f"{role} 角色所有实例 max-running-requests 之和={sum(vals)} 小于 "
+                       f"scenario.target_concurrency={cfg.target_concurrency}（per_role）")
+                (errors if cfg.scenario_purpose == "target" else warnings).append(msg)
+
+    all_ctx = {v for s in ctx_by_role.values() for v in s}
+    if len(all_ctx) > 1:
+        msg = f"Prefill/Decode 实例间 context-length 不一致: {sorted(str(v) for v in all_ctx)}"
+        if cfg.scenario_purpose == "target" and "context-length" not in cfg.allow_pd_mismatch:
+            errors.append(msg + "（正式场景须对齐，若为刻意对照请在 [scenario] 中设置 allow_pd_mismatch=['context-length']）")
+        else:
+            warnings.append(msg + "，请确认是否为计划对照")
+    all_kv = {v for s in kv_by_role.values() for v in s}
+    if len(all_kv) > 1:
+        msg = f"Prefill/Decode 实例间 kv-cache-dtype 不一致: {sorted(str(v) for v in all_kv)}"
+        if cfg.scenario_purpose == "target" and "kv-cache-dtype" not in cfg.allow_pd_mismatch:
+            errors.append(msg + "（正式场景须对齐，若为刻意对照请在 [scenario] 中设置 allow_pd_mismatch=['kv-cache-dtype']）")
+        else:
+            warnings.append(msg + "，请确认是否为计划对照")
+
+
+def _check_extra_args(cfg: Config, errors: list):
+    """校验 router / mooncake / container 额外参数与 prefill_policy 不得覆盖受保护参数或携带控制字符。"""
+    if any(ch in cfg.prefill_policy for ch in ("\r", "\n", "\x00")) or cfg.prefill_policy.strip().startswith("-"):
+        errors.append(f"router.prefill_policy 非法: {cfg.prefill_policy!r}")
+
+    for tok in cfg.router_extra:
+        if any(ch in tok for ch in ("\r", "\n", "\x00")):
+            errors.append(f"router.extra_args 不能含控制字符: {tok!r}")
+            continue
+        t = tok.strip()
+        if t.startswith("-"):
+            name = t.lstrip("-").split("=", 1)[0].replace("_", "-")
+            if name in ROUTER_PROTECTED_ARGS:
+                errors.append(f"router.extra_args 禁止重复或覆盖受保护参数 --{name}: {tok!r}")
+
+    for tok in cfg.mc_extra:
+        if any(ch in tok for ch in ("\r", "\n", "\x00")):
+            errors.append(f"mooncake.extra_args 不能含控制字符: {tok!r}")
+            continue
+        t = tok.strip()
+        if t.startswith("-"):
+            name = t.lstrip("-").split("=", 1)[0].replace("_", "-")
+            if name in MOONCAKE_PROTECTED_ARGS:
+                errors.append(f"mooncake.extra_args 禁止重复或覆盖受保护参数 --{name}: {tok!r}")
+
+    for tok in cfg.extra_args:
+        if any(ch in tok for ch in ("\r", "\n", "\x00")):
+            errors.append(f"container.extra_args 不能含控制字符: {tok!r}")
+            continue
+        t = tok.strip()
+        if t.startswith("-"):
+            name = t.lstrip("-").split("=", 1)[0].replace("_", "-")
+            if name in CONTAINER_PROTECTED_ARGS:
+                errors.append(f"container.extra_args 禁止覆盖受保护容器参数 --{name}: {tok!r}")
+
+
+def _check_final_argv(cfg: Config, errors: list):
+    """展开每个 member 最终启动 argv，核验受保护与关键参数未被重复注入或篡改。"""
+    checked_single = ("context-length", "kv-cache-dtype", "max-running-requests") + DERIVED_ARGS
+    for i in cfg.instances:
+        for m in i.members:
+            rendered = instance_args(cfg, i, m)
+            tokens = []
+            for part in rendered:
+                try:
+                    tokens.extend(shlex.split(part))
+                except ValueError as exc:
+                    errors.append(f"{m.name}: 最终参数分词失败: {exc}")
+                    break
+            seen_vals: dict[str, list[str]] = {}
+            idx = 0
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok.startswith("--"):
+                    if "=" in tok:
+                        flag, fval = tok[2:].split("=", 1)
+                        seen_vals.setdefault(flag, []).append(fval)
+                        idx += 1
+                        continue
+                    flag = tok[2:]
+                    if flag in checked_single:
+                        fval = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+                        seen_vals.setdefault(flag, []).append(fval)
+                        idx += 2
+                        continue
+                idx += 1
+            for flag in checked_single:
+                vals = seen_vals.get(flag, [])
+                if len(vals) > 1:
+                    errors.append(f"{m.name}: 最终 argv 出现重复的 --{flag} 选项: {vals}")
+            ctx_vals = seen_vals.get("context-length", [])
+            if len(ctx_vals) == 1:
+                expected = i.args.get("context-length")
+                if expected is None or str(expected) != ctx_vals[0]:
+                    errors.append(
+                        f"{m.name}: 最终 argv 中的 --context-length={ctx_vals[0]!r} 与已校验值 {expected!r} 不一致"
+                    )
+
+
 # ───────────────────────── 渲染小工具 ─────────────────────────
 
 def env_str(v) -> str:
@@ -1106,10 +1504,11 @@ def derived_env(cfg: Config, inst: Instance, m: Member) -> list:
     ]
     if inst.role == "prefill" and cfg.mooncake_enabled:
         p1ip = cfg.p1_node.ip
+        p1host = _url_host(p1ip)
         out += [
             ("MOONCAKE_LOCAL_HOSTNAME", node.ip),
-            ("MOONCAKE_TE_META_DATA_SERVER", f"http://{p1ip}:{cfg.metadata_port}/metadata"),
-            ("MOONCAKE_MASTER", f"{p1ip}:{cfg.rpc_port}"),
+            ("MOONCAKE_TE_META_DATA_SERVER", f"http://{p1host}:{cfg.metadata_port}/metadata"),
+            ("MOONCAKE_MASTER", f"{p1host}:{cfg.rpc_port}"),
             ("MOONCAKE_GLOBAL_SEGMENT_SIZE", cfg.segment_size),
         ]
     return out
@@ -1164,15 +1563,15 @@ def mooncake_args(cfg: Config) -> list:
 def router_args(cfg: Config) -> list:
     out = ["--pd-disaggregation"]
     for p in cfg.prefills:
-        out.append(f"--prefill http://{cfg.node_of(p.rank0).ip}:{p.port} {p.bootstrap_port}")
+        out.append(f"--prefill http://{_url_host(cfg.node_of(p.rank0).ip)}:{p.port} {p.bootstrap_port}")
     for d in cfg.decodes:
-        out.append(f"--decode http://{cfg.node_of(d.rank0).ip}:{d.port}")
+        out.append(f"--decode http://{_url_host(cfg.node_of(d.rank0).ip)}:{d.port}")
     out += ["--host 0.0.0.0", f"--port {cfg.router_port}", f"--prefill-policy {q(cfg.prefill_policy)}"]
     return out + [q(a) for a in cfg.router_extra]
 
 
 def worker_urls(cfg: Config) -> list:
-    return [f"http://{cfg.node_of(i.rank0).ip}:{i.port}" for i in cfg.prefills + cfg.decodes]
+    return [f"http://{_url_host(cfg.node_of(i.rank0).ip)}:{i.port}" for i in cfg.prefills + cfg.decodes]
 
 
 def router_gate(cfg: Config) -> str:
@@ -1201,16 +1600,24 @@ def launcher_body(env_items: list, cmd: str, args: list) -> str:
 
 def launcher_script(cfg: Config, name: str, body: str) -> str:
     head = f"""#!/usr/bin/env bash
-# generated by render.py from {cfg.src_name}; do not edit
+# generated by render.py from {_safe_comment(cfg.src_name)}; do not edit
 set -euo pipefail
 NAME={q(name)}
 DEPLOY_DIR={q(cfg.deploy_dir)}
 mkdir -p "$DEPLOY_DIR/logs" "$DEPLOY_DIR/run" "$DEPLOY_DIR/profile"
 PID_FILE="$DEPLOY_DIR/run/$NAME.pid"
-if [[ -f $PID_FILE ]] && kill -0 -- "-$(cat "$PID_FILE")" 2>/dev/null; then echo "$NAME already running" >&2; exit 1; fi
+SNAP_FILE="$DEPLOY_DIR/run/$NAME.pgid.snapshot"
+if [[ -f $PID_FILE ]]; then
+  OLD_PID=$(awk '{{ sub(/\\r$/, ""); if ($0 ~ /^[ \\t]*$/) next; n++; l=$0 }} END {{ if (n==1 && l ~ /^[1-9][0-9]*$/) print l }}' "$PID_FILE" 2>/dev/null || true)
+  if [[ -n $OLD_PID ]] && kill -0 -- "-$OLD_PID" 2>/dev/null; then echo "$NAME already running" >&2; exit 1; fi
+fi
 LOG="$DEPLOY_DIR/logs/${{NAME}}_$(date +%Y%m%d_%H%M%S).log"
 ln -sfn "$LOG" "$DEPLOY_DIR/logs/$NAME.log"
-echo $$ > "$PID_FILE"
+START_TICKS=$(awk '{{ sub(/^.*\\) /, ""); print $20 }}' "/proc/$$/stat" 2>/dev/null || true)
+if [[ ! $START_TICKS =~ ^[0-9]+$ ]]; then echo "cannot capture process start_ticks from /proc/$$/stat" >&2; exit 1; fi
+STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+printf '%s\\n' "$$" > "$PID_FILE"
+printf 'PGID=%s|START_TICKS=%s|STARTED_AT=%s\\n' "$$" "$START_TICKS" "$STARTED_AT" > "$SNAP_FILE"
 cd "$DEPLOY_DIR"
 exec >"$LOG" 2>&1
 """
@@ -1219,27 +1626,112 @@ exec >"$LOG" 2>&1
 
 def stop_script(cfg: Config) -> str:
     return f"""#!/usr/bin/env bash
-# generated by render.py from {cfg.src_name}; do not edit
-# usage: stop.sh <NAME>   stop the process group recorded in run/<NAME>.pid
+# generated by render.py from {_safe_comment(cfg.src_name)}; do not edit
+# usage: stop.sh <NAME>   stop the process group recorded in run/<NAME>.pid (requires & verifies .pgid.snapshot + START_TICKS)
 set -uo pipefail
+export LC_ALL=C
 NAME=${{1:?usage: stop.sh NAME}}
+PROC_ROOT="${{PROC_ROOT:-/proc}}"
 DEPLOY_DIR={q(cfg.deploy_dir)}
 PID_FILE="$DEPLOY_DIR/run/$NAME.pid"
-PGID=$(cat "$PID_FILE" 2>/dev/null || true)
-# pgid must be a number > 1 (never signal -1 / 0)
-if [[ ! $PGID =~ ^[0-9]+$ ]] || (( PGID <= 1 )) || ! kill -0 -- "-$PGID" 2>/dev/null; then
-  echo "$NAME not running"
-  rm -f "$PID_FILE"
-  exit 0
+SNAP_FILE="$DEPLOY_DIR/run/$NAME.pgid.snapshot"
+read_single_pid() {{
+  awk '{{ sub(/\\r$/, ""); if ($0 ~ /^[ \\t]*$/) next; n++; line=$0 }}
+       END {{ if (n==1 && line ~ /^[1-9][0-9]*$/) {{ print line; exit 0 }} exit 1 }}' "$1" 2>/dev/null
+}}
+read_strict_snap() {{
+  awk '{{ sub(/\\r$/, ""); if ($0 ~ /^[ \\t]*$/) next; n++; line=$0 }}
+       END {{
+         if (n!=1) exit 1
+         if (line !~ /^PGID=[1-9][0-9]*\\|START_TICKS=[0-9]+\\|STARTED_AT=[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9][^|[:space:]]*$/) exit 1
+         split(line, a, "|")
+         sub(/^PGID=/, "", a[1]); sub(/^START_TICKS=/, "", a[2]); sub(/^STARTED_AT=/, "", a[3])
+         printf "%s|%s|%s\\n", a[1], a[2], a[3]
+         exit 0
+       }}' "$1" 2>/dev/null
+}}
+if [[ ! -f $PID_FILE ]]; then
+  echo "$NAME has no active pid file" >&2
+  exit 1
 fi
+if [[ ! -f $SNAP_FILE ]]; then
+  echo "$NAME missing pgid snapshot ($SNAP_FILE); refusing to signal without process identity" >&2
+  exit 1
+fi
+PGID=$(read_single_pid "$PID_FILE") || {{ echo "$NAME has malformed or multi-line pid file" >&2; exit 1; }}
+SNAP_RAW=$(read_strict_snap "$SNAP_FILE") || {{ echo "$NAME has malformed snapshot file" >&2; exit 1; }}
+IFS='|' read -r SNAP_PGID SNAP_TICKS SNAP_AT <<< "$SNAP_RAW"
+if (( 10#$PGID <= 1 )) || [[ $SNAP_PGID != "$PGID" ]]; then
+  echo "$NAME pid/snapshot mismatch (pid=$PGID snapshot=$SNAP_PGID); refusing to signal" >&2
+  exit 1
+fi
+probe_pgid() {{
+  local err rc low
+  err=$(kill -0 -- "-$1" 2>&1)
+  rc=$?
+  if [[ $rc == 0 ]]; then return 0; fi
+  low=$(printf '%s' "$err" | tr 'A-Z' 'a-z')
+  if [[ $low == *"no such process"* ]]; then return 1; fi
+  echo "cannot verify process group -$1: $err" >&2
+  return 2
+}}
+verify_pgid_identity() {{
+  local live_ticks="" sf st_pgrp st_ticks orphan_ok=0
+  if [[ -r "$PROC_ROOT/$PGID/stat" ]]; then
+    live_ticks=$(awk '{{ sub(/^.*\\) /, ""); print $20 }}' "$PROC_ROOT/$PGID/stat" 2>/dev/null || true)
+    if [[ ! $live_ticks =~ ^[0-9]+$ || $live_ticks != "$SNAP_TICKS" ]]; then
+      echo "$NAME pgid=$PGID start_ticks mismatch (live=$live_ticks expect=$SNAP_TICKS); possible PID reuse, refusing to signal" >&2
+      return 3
+    fi
+    return 0
+  fi
+  # Group leader already died/reaped: verify /proc is readable and orphaned members belong to pgrp==PGID with starttime >= SNAP_TICKS
+  if [[ -r "$PROC_ROOT/1/stat" || -d "$PROC_ROOT/self" ]]; then
+    while IFS= read -r sf; do
+      [[ -r $sf ]] || continue
+      local cand_pid=${{sf#"$PROC_ROOT"/}}; cand_pid=${{cand_pid%/stat}}
+      [[ $cand_pid =~ ^[0-9]+$ ]] || continue
+      read -r st_pgrp st_ticks < <(awk '{{ sub(/^.*\\) /, ""); if (NF >= 20) print $3, $20 }}' "$sf" 2>/dev/null || true)
+      if [[ $st_pgrp == "$PGID" && $st_ticks =~ ^[0-9]+$ ]] && (( 10#$st_ticks >= 10#$SNAP_TICKS )); then
+        orphan_ok=1; break
+      fi
+    done < <(find "$PROC_ROOT" -maxdepth 2 -name stat 2>/dev/null)
+    if (( orphan_ok == 1 )); then
+      return 0
+    fi
+  fi
+  echo "$NAME cannot verify pgid=$PGID identity via $PROC_ROOT (leader absent and no matching orphan member with starttime>=$SNAP_TICKS); refusing automatic signal" >&2
+  return 3
+}}
+probe_pgid "$PGID"; st=$?
+if [[ $st == 1 ]]; then
+  rm -f "$PID_FILE"
+  echo "$NAME not running"
+  exit 0
+elif [[ $st != 0 ]]; then
+  exit 1
+fi
+verify_pgid_identity || exit $?
 kill -TERM -- "-$PGID" 2>/dev/null || true
 for _ in $(seq 1 30); do
-  kill -0 -- "-$PGID" 2>/dev/null || break
+  probe_pgid "$PGID"; st=$?
+  [[ $st == 1 ]] && break
   sleep 1
 done
-if kill -0 -- "-$PGID" 2>/dev/null; then
+probe_pgid "$PGID"; st=$?
+if [[ $st == 0 ]]; then
+  verify_pgid_identity || exit $?
   kill -KILL -- "-$PGID" 2>/dev/null || true
-  sleep 1
+  for _ in $(seq 1 5); do
+    probe_pgid "$PGID"; st=$?
+    [[ $st == 1 ]] && break
+    sleep 1
+  done
+fi
+probe_pgid "$PGID"; st=$?
+if [[ $st != 1 ]]; then
+  echo "$NAME failed to stop cleanly (pgid=$PGID still alive or unverifiable); pid file retained" >&2
+  exit 1
 fi
 rm -f "$PID_FILE"
 echo "$NAME stopped"
@@ -1274,17 +1766,45 @@ to() {
 }
 """
 
-PREFLIGHT_LIB = COMMON_LIB + r"""check_container() {
-  local c=$1 item="container:$1" st img nm priv mounts bad=""
+PREFLIGHT_LIB = COMMON_LIB + r"""is_exact_absent() {
+  local rc=$1 out=$2 target=$3 low_tgt
+  [[ $rc == 1 ]] || return 1
+  low_tgt=$(printf '%s' "$target" | tr 'A-Z' 'a-z')
+  printf '%s\n' "$out" | awk -v tgt="$low_tgt" '
+    {
+      line = $0; gsub(/\r/, "", line); gsub(/^[ \t]+|[ \t]+$/, "", line)
+      if (line == "" || line == "[]") next
+      n++; low = tolower(line)
+      ok = (low == "no such container: " tgt || low == "no such container: /" tgt ||
+            low == "no such object: " tgt || low == "error: no such container: " tgt ||
+            low == "error: no such container: /" tgt || low == "error: no such object: " tgt ||
+            low == "error response from daemon: no such container: " tgt ||
+            low == "error response from daemon: no such container: /" tgt)
+      if (!ok) bad = 1
+    }
+    END { exit !(n == 1 && !bad) }
+  '
+}
+check_container() {
+  local c=$1 item="container:$1" out rc st img nm priv mounts bad=""
   if [[ $DOCKER_OK != 1 ]]; then
     emit WARN "$item" "skipped (docker unavailable)"
     return
   fi
-  if ! to 20 docker container inspect "$c" >/dev/null 2>&1; then
-    emit OK "$item" "not exist, will create"
+  out=$(to 20 docker container inspect -f '{{.State.Status}}' "$c" 2>&1 </dev/null)
+  rc=$?
+  if [[ $rc == 124 ]]; then
+    emit FAIL "$item" "docker container inspect timed out (rc=124)"
+    return
+  elif [[ $rc != 0 ]]; then
+    if is_exact_absent "$rc" "$out" "$c"; then
+      emit OK "$item" "not exist, will create"
+      return
+    fi
+    emit FAIL "$item" "docker container inspect failed (rc=$rc): ${out:0:180}"
     return
   fi
-  st=$(docker container inspect -f '{{.State.Status}}' "$c" 2>/dev/null)
+  st="$out"
   emit INFO "$item" "exists, status=$st"
   if [[ -n $IMG_ID ]]; then
     img=$(docker container inspect -f '{{.Image}}' "$c" 2>/dev/null)
@@ -1320,41 +1840,71 @@ PREFLIGHT_LIB = COMMON_LIB + r"""check_container() {
       ;;
   esac
 }
-TCP_FILES="/proc/net/tcp /proc/net/tcp6"
-proc_listen_line() {
-  local hex f sl la ra st rest
-  printf -v hex '%04X' "$1"
-  for f in $TCP_FILES; do
-    [[ -r $f ]] || continue
-    while read -r sl la ra st rest; do
-      if [[ $st == 0A && ${la##*:} == "$hex" ]]; then
-        printf '%s local=%s\n' "${f##*/}" "$la"
-        return 0
-      fi
-    done <"$f"
+TCP_FILES="${PROC_NET_TCP:-/proc/net/tcp} ${PROC_NET_TCP6:-/proc/net/tcp6}"
+proc_port_check() {
+  local p=$1 hex f rc detail=""
+  local tcp_path="${PROC_NET_TCP:-/proc/net/tcp}"
+  local tcp6_path="${PROC_NET_TCP6:-/proc/net/tcp6}"
+  local ipv6_dis_path="${PROC_DISABLE_IPV6:-/proc/sys/net/ipv6/conf/all/disable_ipv6}"
+  local ipv6_disabled="0"
+  [[ -r $ipv6_dis_path ]] && ipv6_disabled=$(cat "$ipv6_dis_path" 2>/dev/null || echo 0)
+  [[ -r $tcp_path ]] || return 2
+  [[ $ipv6_disabled == "1" || -r $tcp6_path ]] || return 2
+  printf -v hex '%04X' "$((10#$p))"
+  for f in "$tcp_path" "$tcp6_path"; do
+    [[ $f == "$tcp6_path" && $ipv6_disabled == "1" ]] && continue
+    detail=$(awk -v hex="$hex" -v fn="${f##*/}" '
+      NR == 1 {
+        sub(/\r$/, "")
+        if ($0 !~ /^[ \t]*sl[ \t]+local_address[ \t]+rem_address[ \t]+st([ \t]|$)/) { bad = 1; exit 2 }
+        hdr = 1; next
+      }
+      {
+        sub(/\r$/, "")
+        if ($0 ~ /^[ \t]*$/) next
+        if (NF < 4 || $1 !~ /^[0-9]+:$/ || $2 !~ /^[0-9A-Fa-f]+:[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/ || $4 !~ /^[0-9A-Fa-f][0-9A-Fa-f]$/) {
+          bad = 1; exit 2
+        }
+        split($2, parts, ":")
+        if (toupper($4) == "0A" && toupper(parts[2]) == hex) {
+          printf "%s local=%s\n", fn, $2; found = 1; exit 1
+        }
+      }
+      END { if (found) exit 1; if (bad || !hdr) exit 2; exit 0 }
+    ' "$f" 2>/dev/null)
+    rc=$?
+    if [[ $rc == 1 ]]; then printf '%s\n' "$detail"; return 1; elif [[ $rc != 0 ]]; then return 2; fi
   done
-  return 1
+  return 0
 }
 check_port() {
-  local p=$1 label=$2 line=""
-  case $PORT_MODE in
-    ss)
-      if [[ -n $(ss -ltnH "sport = :$p" 2>/dev/null) ]]; then
-        line=$(ss -ltnpH "sport = :$p" 2>/dev/null | head -n 1)
+  local p=$1 label=$2 ss_out="" ss_rc=1 line="" prc=2
+  if [[ $PORT_MODE == ss ]]; then
+    ss_out=$(to 15 ss -ltnH "sport = :$p" 2>&1 </dev/null)
+    ss_rc=$?
+    if [[ $ss_rc == 0 ]]; then
+      line=$(printf '%s\n' "$ss_out" | awk '{ sub(/\r$/, "") } !/^[ \t]*$/ { print; exit }')
+      if [[ -n $line ]]; then
+        detail=$(to 15 ss -ltnpH "sport = :$p" 2>/dev/null | awk '{ sub(/\r$/, "") } !/^[ \t]*$/ { print; exit }')
+        emit FAIL "port:$p" "$label already in use: ${detail:-$line}"
+      else
+        emit OK "port:$p" "$label free"
       fi
-      ;;
-    proc)
-      line=$(proc_listen_line "$p")
-      ;;
-    *)
-      return 0
-      ;;
-  esac
-  if [[ -n $line ]]; then
-    emit FAIL "port:$p" "$label already in use: $line"
-  else
-    emit OK "port:$p" "$label free"
+      return
+    fi
   fi
+  line=$(proc_port_check "$p")
+  prc=$?
+  case "$prc" in
+    0) emit OK "port:$p" "$label free (/proc/net/tcp)" ;;
+    1) emit FAIL "port:$p" "$label already in use: $line" ;;
+    *)
+      if [[ $PORT_MODE == ss ]]; then
+        emit FAIL "port:$p" "$label cannot verify free (ss rc=$ss_rc: ${ss_out:0:120}; /proc/net/tcp{,6} unavailable)"
+      else
+        emit FAIL "port:$p" "$label cannot verify free (/proc/net/tcp{,6} incomplete/unavailable)"
+      fi ;;
+  esac
 }
 """
 
@@ -1400,8 +1950,9 @@ def preflight_script(cfg: Config, node: Node) -> str:
     p1_here = cfg.p1.rank0.node == node.alias
     L = [
         "#!/usr/bin/env bash",
-        f"# generated by render.py from {cfg.src_name}; do not edit",
-        f"# read-only preflight for node {node.alias}; prints CHECK lines and a SUMMARY line",
+        "export LC_ALL=C",
+        f"# generated by render.py from {_safe_comment(cfg.src_name)}; do not edit",
+        f"# read-only preflight for node {_safe_comment(node.alias)}; prints CHECK lines and a SUMMARY line",
         f"IMAGE={q(cfg.image_ref)}",
         f"POLICY={q(cfg.pull_policy)}",
         f"ON_CONFLICT={q(cfg.on_conflict)}",
@@ -1525,6 +2076,8 @@ def preflight_script(cfg: Config, node: Node) -> str:
         "}",
         "main </dev/null",
         'printf \'SUMMARY fail=%d warn=%d\\n\' "$FAIL" "$WARN"',
+        'if (( FAIL > 0 )); then exit 1; fi',
+        "exit 0",
     ]
     return "\n".join(L) + "\n"
 
@@ -1534,8 +2087,9 @@ def diag_script(cfg: Config, node: Node) -> str:
     mems = cfg.members_on(node.alias)
     L = [
         "#!/usr/bin/env bash",
-        f"# generated by render.py from {cfg.src_name}; do not edit",
-        f"# read-only diagnostics for node {node.alias}; prints CHECK lines and a SUMMARY line",
+        "export LC_ALL=C",
+        f"# generated by render.py from {_safe_comment(cfg.src_name)}; do not edit",
+        f"# read-only diagnostics for node {_safe_comment(node.alias)}; prints CHECK lines and a SUMMARY line",
         f"NODE_IP={q(node.ip)}",
         f"IFNAME={q(node.ifname)}",
         'if [[ -r /opt/hyhal/env.sh ]]; then source /opt/hyhal/env.sh; fi',
@@ -1580,10 +2134,10 @@ def diag_script(cfg: Config, node: Node) -> str:
     if not gid_users:
         L.append('emit INFO gid "no instance sets ROCSHMEM_IB_GID_INDEX"')
     for idx, users in gid_users.items():
-        if idx.isdigit():
+        if re.fullmatch(r"(?:0|[1-9][0-9]*)", idx):
             L.append(f"show_gid {q(dev0)} {node.ib_port} {idx} {q(','.join(users))}")
         else:
-            L.append(f"emit FAIL gid:{idx} {q('ROCSHMEM_IB_GID_INDEX is not a number, used by ' + ','.join(users))}")
+            L.append(f"emit FAIL {q('gid:' + idx)} {q('ROCSHMEM_IB_GID_INDEX is not a number, used by ' + ','.join(users))}")
     L.append(f"list_roce_v2 {q(dev0)} {node.ib_port}")
     L += [
         "# 4. model files",
@@ -1623,6 +2177,116 @@ to() {
   shift
   if have timeout; then timeout "$t" "$@"; else "$@"; fi
 }
+PY_BIN=""
+for _py in python3 python; do
+  if have "$_py" && "$_py" -c 'import json, sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+    PY_BIN="$_py"
+    break
+  fi
+done
+PY_PARSE_JSON='
+import json, re, sys
+SCALE = {
+    "b": 1, "bytes": 1,
+    "kib": 1024, "mib": 1024**2, "gib": 1024**3, "tib": 1024**4,
+    "kb": 1000, "mb": 1000**2, "gb": 1000**3, "tb": 1000**4,
+}
+DISP = {
+    "b": "B", "bytes": "B",
+    "kib": "KiB", "mib": "MiB", "gib": "GiB", "tib": "TiB",
+    "kb": "KB", "mb": "MB", "gb": "GB", "tb": "TB",
+}
+CARD_RE = re.compile(r"^[A-Za-z]+\[?([0-9]+)\]?$")
+NUM_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+UNIT_RE = re.compile(r"\(\s*(bytes|b|kib|mib|gib|tib|kb|mb|gb|tb)\s*\)", re.I)
+
+dup_global = False
+
+def no_dup_pairs(pairs):
+    global dup_global
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            dup_global = True
+        d[k] = v
+    return d
+
+raw = sys.stdin.read()
+try:
+    obj = json.loads(raw, object_pairs_hook=no_dup_pairs)
+except Exception:
+    sys.exit(1)
+if not isinstance(obj, dict):
+    sys.exit(1)
+if dup_global:
+    print("X *")
+    sys.exit(0)
+
+seen_cards = {}
+bad_cards = set()
+bad_raw_keys = []
+
+for k, v in obj.items():
+    m = CARD_RE.match(str(k))
+    if not m:
+        continue
+    raw_cid = m.group(1)
+    if len(raw_cid) > 1 and raw_cid.startswith("0"):
+        bad_raw_keys.append(raw_cid)
+        bad_cards.add(str(int(raw_cid)))
+        continue
+    cid = raw_cid
+    if cid in seen_cards:
+        bad_cards.add(cid)
+        continue
+    seen_cards[cid] = v
+
+for rk in bad_raw_keys:
+    print(f"C {rk}")
+    print(f"X {rk}")
+
+for cid, v in seen_cards.items():
+    print(f"C {cid}")
+    if cid in bad_cards:
+        print(f"X {cid}")
+        continue
+    if not isinstance(v, dict):
+        continue
+    tot_v = tot_u = used_v = used_u = None
+    bad = False
+    for fk, fv in v.items():
+        lfk = str(fk).lower()
+        um = UNIT_RE.search(lfk)
+        u = um.group(1).lower() if um else ""
+        if "vram total used memory" in lfk:
+            if used_v is not None:
+                bad = True
+            used_v, used_u = fv, u
+        elif "vram total memory" in lfk:
+            if tot_v is not None:
+                bad = True
+            tot_v, tot_u = fv, u
+    if bad:
+        print(f"X {cid}")
+        continue
+    if tot_v is None or used_v is None:
+        continue
+    if isinstance(tot_v, bool) or isinstance(used_v, bool):
+        continue
+    ts = str(tot_v).strip()
+    us = str(used_v).strip()
+    if not (NUM_RE.match(ts) and NUM_RE.match(us)):
+        continue
+    if tot_u not in SCALE or used_u not in SCALE:
+        continue
+    tv = float(ts)
+    uv = float(us)
+    if tv <= 0 or uv < 0:
+        continue
+    ub = uv * SCALE[used_u]
+    tb = tv * SCALE[tot_u]
+    print(f"M {cid} {ub * 100.0 / tb:.2f} {ub:.17g} {tb:.17g} {us}{DISP[used_u]}/{ts}{DISP[tot_u]}")
+'
 AWK_JSON='
 BEGIN {
   scale["B"] = 1
@@ -1631,27 +2295,73 @@ BEGIN {
   units["b"] = units["bytes"] = "B"
   units["kib"] = "KiB"; units["mib"] = "MiB"; units["gib"] = "GiB"; units["tib"] = "TiB"
   units["kb"] = "KB"; units["mb"] = "MB"; units["gb"] = "GB"; units["tb"] = "TB"
+  buf = ""
 }
-function num(s) { sub(/^[^:]*:[ \t]*"?/, "", s); sub(/[^0-9.].*$/, "", s); return s }
-function unit(s, u) {
-  if (!match(s, /\([ \t]*(bytes|b|kib|mib|gib|tib|kb|mb|gb|tb)[ \t]*\)/)) return ""
-  u = substr(s, RSTART, RLENGTH); gsub(/[() \t]/, "", u)
+{ buf = buf " " $0 }
+function unit_of(k, u) {
+  k = tolower(k)
+  if (!match(k, /\([ \t]*(bytes|b|kib|mib|gib|tib|kb|mb|gb|tb)[ \t]*\)/)) return ""
+  u = substr(k, RSTART, RLENGTH); gsub(/[() \t]/, "", u)
   return units[u]
 }
-{
-  n = split($0, P, /[{},]/)
-  for (k = 1; k <= n; k++) {
-    s = P[k]; l = tolower(s)
-    if (match(s, /"[A-Za-z]+\[?[0-9]+\]?"/)) { cur = substr(s, RSTART, RLENGTH); gsub(/[^0-9]/, "", cur) }
-    else if (cur != "" && l ~ /vram total used memory/) { used[cur] = num(s); used_unit[cur] = unit(l) }
-    else if (cur != "" && l ~ /vram total memory/) { tot[cur] = num(s); total_unit[cur] = unit(l) }
-  }
+function clean_val(v) {
+  gsub(/^[ \t]+|[ \t]+$/, "", v)
+  if (v ~ /^".*"$/) v = substr(v, 2, length(v) - 2)
+  gsub(/^[ \t]+|[ \t]+$/, "", v)
+  return v
 }
 END {
-  for (c in tot)
-    if (tot[c] ~ /^[0-9]+(\.[0-9]+)?$/ && tot[c] + 0 > 0 && used[c] ~ /^[0-9]+(\.[0-9]+)?$/ &&
-        total_unit[c] in scale && used_unit[c] in scale)
-      printf "M %s %.2f %s%s/%s%s\n", c, used[c] * scale[used_unit[c]] * 100 / (tot[c] * scale[total_unit[c]]), used[c], used_unit[c], tot[c], total_unit[c]
+  s = buf; gsub(/^[ \t]+|[ \t]+$/, "", s)
+  if (substr(s, 1, 1) != "{" || substr(s, length(s), 1) != "}") exit 1
+  depth = 0; cur = ""; i = 1; n = length(s)
+  while (i <= n) {
+    ch = substr(s, i, 1)
+    if (ch == "{") { depth++; i++; continue }
+    if (ch == "}") { depth--; if (depth < 0) exit 1; if (depth <= 1) cur = ""; i++; continue }
+    if (ch ~ /[ \t,]/) { i++; continue }
+    rest = substr(s, i)
+    if (match(rest, /^"[^"]*"[ \t]*:[ \t]*([{]|"[^"]*"|[^],}"{ \t]+)/)) {
+      pair = substr(rest, 1, RLENGTH); i += RLENGTH
+      match(pair, /^"[^"]*"/); key = substr(pair, 2, RLENGTH - 2)
+      val = substr(pair, RLENGTH + 1); sub(/^[ \t]*:[ \t]*/, "", val)
+      if (depth == 1 && key ~ /^[A-Za-z]+\[?[0-9]+\]?$/) {
+        raw_cid = key; gsub(/[^0-9]/, "", raw_cid)
+        if (raw_cid ~ /^0[0-9]+$/) {
+          seen_card[raw_cid] = 1; bad_card[raw_cid] = 1; bad_card[(raw_cid + 0) ""] = 1
+          if (val == "{") { depth++; cur = "" } else { cur = "" }
+          continue
+        }
+        cid = raw_cid
+        if (cid in seen_card) {
+          bad_card[cid] = 1
+          if (val == "{") { depth++; cur = "" } else { cur = "" }
+          continue
+        }
+        seen_card[cid] = 1
+        if (val == "{") { depth++; cur = cid } else { cur = "" }
+        continue
+      }
+      if (val == "{") { depth++; cur = ""; continue }
+      if (depth == 2 && cur != "") {
+        lk = tolower(key); cv = clean_val(val)
+        if (lk ~ /vram total used memory/) { if (cur in used) dup_field[cur] = 1; used[cur] = cv; used_unit[cur] = unit_of(lk) }
+        else if (lk ~ /vram total memory/) { if (cur in tot) dup_field[cur] = 1; tot[cur] = cv; total_unit[cur] = unit_of(lk) }
+      }
+      continue
+    }
+    exit 1
+  }
+  if (depth != 0) exit 1
+  for (c in seen_card) {
+    if ((c in bad_card) || (c in dup_field)) { printf "X %s\n", c; continue }
+    if ((c in tot) && (c in used) &&
+        tot[c] ~ /^[0-9]+(\.[0-9]+)?$/ && tot[c] + 0 > 0 &&
+        used[c] ~ /^[0-9]+(\.[0-9]+)?$/ &&
+        total_unit[c] in scale && used_unit[c] in scale) {
+      ub = used[c] * scale[used_unit[c]]; tb = tot[c] * scale[total_unit[c]]
+      printf "M %s %.2f %.17g %.17g %s%s/%s%s\n", c, ub * 100 / tb, ub, tb, used[c], used_unit[c], tot[c], total_unit[c]
+    }
+  }
 }'
 AWK_TABLE='
 !hdr && index($0, "VRAM%") {
@@ -1659,29 +2369,112 @@ AWK_TABLE='
   if (col) hdr = NF
   next
 }
-hdr && NF == hdr && $1 ~ /^[0-9]+$/ && $col ~ /^[0-9]+(\.[0-9]+)?%?$/ && !seen[$1]++ {
-  v = $col; sub(/%/, "", v); printf "M %s %s VRAM%% column\n", $1, v
+hdr && $1 ~ /^([0-9]|[1-9][0-9]*)$/ {
+  id = $1; seen[id]++
+  if (seen[id] == 1 && NF == hdr && $col ~ /^[0-9]+(\.[0-9]+)?%$/) {
+    v = $col; sub(/%$/, "", v)
+    val[id] = v
+  }
+}
+END {
+  for (id in seen) {
+    printf "C %s\n", id
+    if (seen[id] > 1) { printf "X %s\n", id; continue }
+    if ((id in val) && val[id] ~ /^[0-9]+(\.[0-9]+)?$/) printf "M %s %.2f %.17g 100 VRAM%% column\n", id, val[id] + 0, val[id] + 0
+  }
 }'
 AWK_USE='
-tolower($0) ~ /memory use|memory allocated|vram%/ && match($0, /\[[0-9]+\]/) {
+tolower($0) ~ /(memory use|memory allocated|vram%).*%|vram%/ &&
+tolower($0) !~ /\([ \t]*(bytes|b|kib|mib|gib|tib|kb|mb|gb|tb)[ \t]*\)/ &&
+match($0, /\[([0-9]|[1-9][0-9]*)\]/) {
   id = substr($0, RSTART + 1, RLENGTH - 2)
-  v = $0; sub(/^.*:[ \t]*/, "", v); sub(/[ \t%]+$/, "", v)
-  if (v ~ /^[0-9]+(\.[0-9]+)?$/ && !seen[id]++) printf "M %s %s memuse\n", id, v
+  seen[id]++
+  if (seen[id] == 1) {
+    v = $0; sub(/^.*:[ \t]*/, "", v); sub(/[ \t%]+$/, "", v)
+    val[id] = v
+  }
+}
+END {
+  for (id in seen) {
+    printf "C %s\n", id
+    if (seen[id] > 1) { printf "X %s\n", id; continue }
+    if (val[id] ~ /^[0-9]+(\.[0-9]+)?$/) printf "M %s %.2f %.17g 100 memuse\n", id, val[id] + 0, val[id] + 0
+  }
 }'
 AWK_PROCS='
-tolower($0) ~ /^[ \t]*no[ \t].*(pid|process)/ { none = 1; next }
-$1 ~ /^[0-9]+$/ && NF >= 2 && $1 + 0 > 0 { print "P", $1, $2; n++ }
-END { print "S", (n > 0 ? "some" : (none ? "none" : "unknown")) }'
+{
+  line = $0; gsub(/\r/, "", line)
+  low = tolower(line)
+}
+line ~ /^[ \t]*$/ { next }
+line ~ /^[ \t]*[=\-_+*#][=\-_+*#][=\-_+*#]+[ \t]*$/ { next }
+low ~ /^[ \t]*=+[ \t]*((rocm|hy-?smi|dcu)[ \t]+)?(system management interface|kfd processes|end of[ \t]+((rocm|hy-?smi|dcu)[ \t]+)?smi[ \t]+log|end of[ \t]+hy-?smi[ \t]+log)[ \t]*=+[ \t]*$/ { next }
+low ~ /^[ \t]*kfd[ \t]+process[ \t]+information:?[ \t]*$/ { next }
+low ~ /^[ \t]*(=+[ \t]*)?(kfd[ \t]+)?(process|pid)s?[ \t]+(summary|info|information|list|running):?[ \t]*(=+[ \t]*)?$/ { next }
+low ~ /^[ \t]*pid[ \t]+(process([ \t]+name)?|name|comm|cmd|vram|sdma)([ \t]+[a-z0-9_()\/%.-]+)*[ \t]*$/ { next }
+low ~ /^[ \t]*no[ \t]+((kfd|active|running|gpu|dcu)[ \t]+)?(kfd[ \t]+)?(pids?|processes?)([ \t]+(currently[ \t]+)?(running|found))?[ \t.!]*$/ {
+  none = 1; next
+}
+$1 ~ /^[1-9][0-9]*$/ && NF >= 2 && low !~ /(permission denied|access denied|not permitted)/ {
+  print "P", $1, $2; n++; next
+}
+low ~ /(error|fail|denied|permission|unable|cannot|invalid|timeout|not found|unsupported|exception)/ {
+  bad = 1; print "E", line; next
+}
+{
+  bad = 1; print "E", line
+}
+END {
+  if (bad || (none && n > 0)) print "S", "unknown"
+  else print "S", (n > 0 ? "some" : (none ? "none" : "unknown"))
+}'
 AWK_PIDGPUS='
-tolower($0) ~ /^[ \t]*pid[ \t]+[0-9]+[ \t]+is using/ { pid = $2; on = 1; next }
-on && $0 ~ /^[ \t]*[0-9]+([ \t]+[0-9]+)*[ \t]*$/ { for (k = 1; k <= NF; k++) print "A", $k, pid; next }
-{ on = 0 }'
+{
+  line = $0; gsub(/\r/, "", line)
+  low = tolower(line)
+}
+line ~ /^[ \t]*$/ { on = 0; next }
+line ~ /^[ \t]*[=\-_+*#][=\-_+*#][=\-_+*#]+[ \t]*$/ { on = 0; next }
+low ~ /^[ \t]*=+[ \t]*((rocm|hy-?smi|dcu)[ \t]+)?(system management interface|kfd processes|kfd process gpus|end of[ \t]+((rocm|hy-?smi|dcu)[ \t]+)?smi[ \t]+log|end of[ \t]+hy-?smi[ \t]+log)[ \t]*=+[ \t]*$/ { on = 0; next }
+low ~ /^[ \t]*kfd[ \t]+process[ \t]+information:?[ \t]*$/ { on = 0; next }
+low ~ /(error|fail|denied|permission|unable|cannot|invalid|timeout|not found|unsupported|exception)/ {
+  on = 0; print "E", "err:" line; next
+}
+low ~ /^[ \t]*(=+[ \t]*)?(kfd|gpu|dcu|drm)[ \t]+(process|pid|gpu)[ \t]+(summary|info|information|list|mapping|devices?|gpus?):?[ \t]*(=+[ \t]*)?$/ { on = 0; next }
+low ~ /^[ \t]*pid[ \t]+[1-9][0-9]*[ \t]+is using[ \t]+[0-9]+[ \t]+(drm[ \t]+)?(devices?|gpus?|cards?|device\(s\))[: \t]*$/ {
+  pid = $2; decl = $5
+  if (seen_decl[pid]++) {
+    print "E", "dup_decl:" pid
+    on = 0
+  } else {
+    print "D", pid, decl
+    on = 1
+  }
+  next
+}
+on && line ~ /^[ \t]*[0-9]+([ \t]+[0-9]+)*[ \t]*$/ {
+  for (k = 1; k <= NF; k++) {
+    tok = $k
+    if (tok !~ /^([0-9]|[1-9][0-9]*)$/) {
+      print "E", "bad_card:" pid ":" tok
+    } else {
+      print "A", tok, pid
+    }
+  }
+  next
+}
+{
+  on = 0
+  print "E", "unparsed:" line
+}'
 MEMTXT=""
+CONFLICTTXT=""
 MEM_RAW=""
 PROC_STATE=unknown
 PROCTXT=""
 ATTRTXT=""
 PROC_RAW=""
+FREE=0
 BUSY=0
 UNK=0
 pick() { printf '%s\n' "$1" | awk -v t="$2" -v i="$3" '$1 == t && $2 == i { $1 = ""; $2 = ""; sub(/^ +/, ""); print; exit }'; }
@@ -1690,7 +2483,7 @@ snip() {
     $0 !~ /^ ?$/ && n < 3 { s = s (n ? " | " : "") $0; n++ }
     END { print substr(s, 1, 240) }'
 }
-over() { awk -v p="$1" -v t="$2" 'BEGIN { exit !(p + 0 > t + 0) }'; }
+over_ratio() { awk -v num="$1" -v den="$2" -v thr="$3" 'BEGIN { exit !(num * 100 > den * thr) }'; }
 card() { printf 'CARD %s %s %s\n' "$1" "$2" "$3"; }
 need_mem() {
   local c
@@ -1699,20 +2492,47 @@ need_mem() {
   done
   return 1
 }
+try_mem_json() {
+  local out rc prc=1 found="" m_lines="" x_lines=""
+  out=$(to 30 "$@" 2>&1 </dev/null)
+  rc=$?
+  if [[ $rc == 0 ]]; then
+    if [[ -n $PY_BIN ]]; then
+      found=$(printf '%s' "$out" | "$PY_BIN" -c "$PY_PARSE_JSON" 2>/dev/null)
+      prc=$?
+    else
+      found=$(printf '%s\n' "$out" | awk "$AWK_JSON" 2>/dev/null)
+      prc=$?
+    fi
+  fi
+  if [[ $rc == 0 && $prc == 0 && -n $found ]]; then
+    m_lines=$(printf '%s\n' "$found" | awk '$1 == "M"')
+    x_lines=$(printf '%s\n' "$found" | awk '$1 == "X"')
+    [[ -n $m_lines ]] && MEMTXT="$MEMTXT$m_lines"$'\n'
+    [[ -n $x_lines ]] && CONFLICTTXT="$CONFLICTTXT$x_lines"$'\n'
+  fi
+  if [[ $rc != 0 || $prc != 0 || -z $m_lines || -n $x_lines ]]; then
+    MEM_RAW="$MEM_RAW${MEM_RAW:+ ## }[$*: rc=$rc parse_rc=$prc] $(snip "$out")"
+  fi
+}
 try_mem() {
-  local prog=$1 out rc found=""
+  local prog=$1 out rc found="" m_lines="" x_lines=""
   shift
   out=$(to 30 "$@" 2>&1 </dev/null)
   rc=$?
   if [[ $rc == 0 ]]; then found=$(printf '%s\n' "$out" | awk "$prog" 2>/dev/null); fi
   if [[ -n $found ]]; then
-    MEMTXT="$MEMTXT$found"$'\n'
-  else
+    m_lines=$(printf '%s\n' "$found" | awk '$1 == "M"')
+    x_lines=$(printf '%s\n' "$found" | awk '$1 == "X"')
+    [[ -n $m_lines ]] && MEMTXT="$MEMTXT$m_lines"$'\n'
+    [[ -n $x_lines ]] && CONFLICTTXT="$CONFLICTTXT$x_lines"$'\n'
+  fi
+  if [[ -z $m_lines || -n $x_lines ]]; then
     MEM_RAW="$MEM_RAW${MEM_RAW:+ ## }[$*: rc=$rc] $(snip "$out")"
   fi
 }
 collect_mem() {
-  need_mem && try_mem "$AWK_JSON" "$1" --showmeminfo vram --json
+  need_mem && try_mem_json "$1" --showmeminfo vram --json
   need_mem && try_mem "$AWK_TABLE" "$1"
   need_mem && try_mem "$AWK_USE" "$1" --showmemuse
 }
@@ -1729,11 +2549,12 @@ collect_procs() {
   if [[ $PROC_STATE == some ]]; then
     out=$(to 30 "$1" --showpidgpus 2>&1 </dev/null)
     rc=$?
-    if [[ $rc == 0 ]]; then ATTRTXT=$(printf '%s\n' "$out" | awk "$AWK_PIDGPUS" 2>/dev/null); fi
+    if [[ $rc == 0 ]]; then ATTRTXT=$(printf '%s\n' "$out" | awk "$AWK_PIDGPUS" 2>/dev/null);
+    else ATTRTXT="E showpidgpus_rc:$rc"; fi
   fi
 }
 main() {
-  local c t m pct busy mnote pnote pp un n_un un_list procok why="" tools=""
+  local c t m pct_disp num den mrest busy mnote pnote pp un n_un un_list procok has_conflict why="" tools=""
   for t in hy-smi rocm-smi; do
     have "$t" && tools="$tools $t"
   done
@@ -1756,19 +2577,40 @@ main() {
   n_un=0
   un_list=""
   if [[ $PROC_STATE == some ]]; then
-    un=$(printf '%s\n%s\n' "$PROCTXT" "$ATTRTXT" | awk '$1 == "P" { p[$2] = $3 } $1 == "A" { a[$3] = 1 }
-      END { for (k in p) if (!(k in a)) { n++; s = s (s ? "," : "") k ":" p[k] } printf "%d %s\n", n + 0, s }')
+    un=$(printf '%s\n%s\n' "$PROCTXT" "$ATTRTXT" | awk '
+      $1 == "E" { errs++; es = es (es ? "," : "") $2; next }
+      $1 == "P" { p[$2] = $3; allp[$2] = 1; next }
+      $1 == "D" { d[$2] = $3 + 0; allp[$2] = 1; next }
+      $1 == "A" { allp[$3] = 1; if (!seen[$3 SUBSEP $2]++) cnt[$3]++; next }
+      END {
+        for (k in allp) {
+          c = cnt[k] + 0; dc = (k in d) ? d[k] : -1; in_p = (k in p)
+          if (!in_p || dc <= 0 || c != dc) {
+            n++; nm = in_p ? p[k] : "?extra_pid"
+            s = s (s ? "," : "") k ":" nm "(" c "/" (dc >= 0 ? dc : "?") ")"
+          }
+        }
+        if (errs > 0) { n += errs; s = s (s ? "," : "") "parse_err(" es ")" }
+        printf "%d %s\n", n + 0, s
+      }')
     n_un=${un%% *}
     un_list=${un#* }
   fi
   for c in $CARDS; do
     busy=0
     procok=0
+    has_conflict=0
+    if printf '%s\n' "$CONFLICTTXT" | awk -v i="$c" '$1 == "X" && ($2 == i || $2 == "*") { f=1; exit } END { exit !f }'; then
+      has_conflict=1
+    fi
     m=$(pick "$MEMTXT" M "$c")
-    if [[ -n $m ]]; then
-      pct=${m%% *}
-      mnote="mem=${pct}% (${m#* })"
-      if over "$pct" "$BUSY_PCT"; then
+    if (( has_conflict == 1 )); then
+      m=""
+      mnote="mem=? conflicting or invalid card entries for card $c: ${MEM_RAW:0:300}"
+    elif [[ -n $m ]]; then
+      read -r pct_disp num den mrest <<< "$m"
+      mnote="mem=${pct_disp}% (${mrest})"
+      if over_ratio "$num" "$den" "$BUSY_PCT"; then
         busy=1
         mnote="$mnote > ${BUSY_PCT}%"
       else
@@ -1784,8 +2626,10 @@ main() {
         pnote="procs=none"
         ;;
       some)
-        pp=$(printf '%s\n%s\n' "$PROCTXT" "$ATTRTXT" | awk -v i="$c" '$1 == "P" { nm[$2] = $3 }
-          $1 == "A" && $2 == i { s = s (s ? "," : "") $3 ":" nm[$3] } END { print s }')
+        pp=$(printf '%s\n%s\n' "$PROCTXT" "$ATTRTXT" | awk -v i="$c" '
+          $1 == "P" { nm[$2] = $3 }
+          $1 == "A" && $2 == i && !seen[$3]++ { s = s (s ? "," : "") $3 ":" nm[$3] }
+          END { print s }')
         if [[ -n $pp ]]; then
           busy=1
           pnote="procs=$pp"
@@ -1793,7 +2637,7 @@ main() {
           procok=1
           pnote="procs=none"
         else
-          pnote="procs=? ($n_un process(es) not mapped to a card: ${un_list:0:120})"
+          pnote="procs=? ($n_un attribution issue(s): ${un_list:0:120})"
         fi
         ;;
       *)
@@ -1805,6 +2649,7 @@ main() {
       BUSY=$((BUSY+1))
     elif [[ -n $m && $procok == 1 ]]; then
       card "$c" FREE "$mnote; $pnote"
+      FREE=$((FREE+1))
     else
       card "$c" UNKNOWN "$mnote; $pnote"
       UNK=$((UNK+1))
@@ -1815,19 +2660,222 @@ main() {
 
 
 def cards_script(cfg: Config, node: Node) -> str:
-    """宿主机只读卡空闲检查：只查本节点计划使用的卡。"""
+    """宿主机只读卡空闲检查：只查本节点计划使用的卡，退出码与 check_cards.sh 对齐（0=FREE,1=BUSY,2=UNKNOWN）。"""
     cards = sorted({c for i, m in cfg.members_on(node.alias) for c in m.cards})
     return "\n".join([
         "#!/usr/bin/env bash",
-        f"# generated by render.py from {cfg.src_name}; do not edit",
-        f"# read-only card idleness check for node {node.alias}; prints CARD lines and a SUMMARY line",
+        f"# generated by render.py from {_safe_comment(cfg.src_name)}; do not edit",
+        f"# read-only card idleness check for node {_safe_comment(node.alias)}; prints CARD lines and a SUMMARY line",
+        "set -f",
+        "export LC_ALL=C",
         f"CARDS={q(' '.join(str(c) for c in cards))}",
         f"BUSY_PCT={cfg.card_busy_mem_pct}",
         'if [[ -r /opt/hyhal/env.sh ]]; then source /opt/hyhal/env.sh; fi',
         CARDS_LIB.rstrip("\n"),
         "main </dev/null",
-        'printf \'SUMMARY busy=%d unknown=%d\\n\' "$BUSY" "$UNK"',
+        'printf \'SUMMARY free=%d busy=%d unknown=%d\\n\' "$FREE" "$BUSY" "$UNK"',
+        'if (( BUSY > 0 )); then exit 1; elif (( UNK > 0 || FREE == 0 )); then exit 2; fi',
+        "exit 0",
     ]) + "\n"
+
+
+def stop_verify_script(cfg: Config, node: Node) -> str:
+    """宿主机只读停服验收：强制核验容器所有权、自有进程组、端口与分配卡号释放，严禁使用全局 kfd=0。"""
+    mems = cfg.members_on(node.alias)
+    cards = sorted({c for _, m in mems for c in m.cards})
+    ports = []
+    pid_checks = []
+    for i, m in mems:
+        pid_checks.append((i.name, m.name, f"{cfg.deploy_dir}/run/{m.name}.pid",
+                           f"{cfg.deploy_dir}/run/{m.name}.pgid.snapshot",
+                           f"{cfg.deploy_dir}/run/{i.name}.owner"))
+        if m.rank == 0:
+            ports += [i.port, i.bootstrap_port, i.dist_init_port]
+    if cfg.p1.rank0.node == node.alias:
+        pid_checks.append((cfg.p1.name, "router", f"{cfg.deploy_dir}/run/router.pid",
+                           f"{cfg.deploy_dir}/run/router.pgid.snapshot",
+                           f"{cfg.deploy_dir}/run/{cfg.p1.name}.owner"))
+        ports.append(cfg.router_port)
+        if cfg.mooncake_enabled:
+            pid_checks.append((cfg.p1.name, "mooncake_master", f"{cfg.deploy_dir}/run/mooncake_master.pid",
+                               f"{cfg.deploy_dir}/run/mooncake_master.pgid.snapshot",
+                               f"{cfg.deploy_dir}/run/{cfg.p1.name}.owner"))
+            ports += [cfg.rpc_port, cfg.metadata_port]
+    ports = sorted(set(ports))
+
+    L = [
+        "#!/usr/bin/env bash",
+        "export LC_ALL=C",
+        f"# generated by render.py from {_safe_comment(cfg.src_name)}; do not edit",
+        f"# read-only targeted stop verification for node {_safe_comment(node.alias)} (never relies on global kfd=0)",
+        "set -uo pipefail",
+        "set -f",
+        f"CARDS={q(' '.join(str(c) for c in cards))}",
+        f"BUSY_PCT={cfg.card_busy_mem_pct}",
+        f"PORTS={q(' '.join(str(p) for p in ports))}",
+        'if [[ -r /opt/hyhal/env.sh ]]; then source /opt/hyhal/env.sh; fi',
+        CARDS_LIB.rstrip("\n"),
+        "RELEASE_FAIL=0",
+        "RELEASE_UNK=0",
+        "OWNERSHIP_MISMATCH=0",
+        "is_exact_absent() {",
+        "  local rc=$1 out=$2 tgt=$3 low_tgt",
+        "  [[ $rc == 1 ]] || return 1",
+        '  low_tgt=$(printf "%s" "$tgt" | tr "A-Z" "a-z")',
+        '  printf "%s\\n" "$out" | awk -v tgt="$low_tgt" \'',
+        '    { line=$0; gsub(/\\r/, "", line); gsub(/^[ \\t]+|[ \\t]+$/, "", line); if (line=="" || line=="[]") next; n++; low=tolower(line);',
+        '      ok=(low=="no such container: " tgt || low=="no such container: /" tgt || low=="no such object: " tgt ||',
+        '          low=="error: no such container: " tgt || low=="error: no such container: /" tgt || low=="error: no such object: " tgt ||',
+        '          low=="error response from daemon: no such container: " tgt || low=="error response from daemon: no such container: /" tgt);',
+        '      if (!ok) bad=1 } END { exit !(n==1 && !bad) }\'',
+        "}",
+        "read_strict_owner() {",
+        '  awk \'{ sub(/\\r$/, ""); if ($0 ~ /^[ \\t]*$/) next; n++; line=$0 }',
+        '    END { if (n!=1) exit 1; if (split(line, a, "|")!=2) exit 1; if (length(a[1])!=64 || a[1] !~ /^[0-9a-fA-F]+$/) exit 1; if (a[2] !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9][^|[:space:]]*$/) exit 1; print line; exit 0 }\' "$1" 2>/dev/null',
+        "}",
+        "check_own_pid() {",
+        "  local ctr=$1 comp=$2 pf=$3 snap=$4 ownerf=$5 out rc id_out id_rc cid st started owner_raw exp_id exp_ts",
+        '  if ! have docker; then printf "CHECK UNKNOWN pid:%s docker unavailable\\n" "$comp"; RELEASE_UNK=$((RELEASE_UNK+1)); return; fi',
+        '  if [[ ! -f $ownerf ]]; then',
+        '    printf "CHECK UNKNOWN ownership:%s missing owner record (%s); cannot verify container ownership\\n" "$ctr" "$ownerf"',
+        "    RELEASE_UNK=$((RELEASE_UNK+1)); return",
+        "  fi",
+        '  owner_raw=$(read_strict_owner "$ownerf") || {',
+        '    printf "CHECK UNKNOWN ownership:%s malformed or multi-line owner record (%s)\\n" "$ctr" "$ownerf"',
+        "    RELEASE_UNK=$((RELEASE_UNK+1)); return",
+        "  }",
+        '  IFS="|" read -r exp_id exp_ts <<< "$owner_raw"',
+        '  exp_id=$(printf "%s" "$exp_id" | tr "A-F" "a-f")',
+        '  out=$(to 15 docker container inspect -f "{{.Id}}|{{.State.Status}}|{{.State.StartedAt}}" "$ctr" 2>&1 </dev/null)',
+        "  rc=$?",
+        "  if [[ $rc == 124 ]]; then",
+        '    printf "CHECK UNKNOWN pid:%s docker inspect timed out (rc=124)\\n" "$comp"; RELEASE_UNK=$((RELEASE_UNK+1)); return',
+        "  elif [[ $rc != 0 ]]; then",
+        '    if is_exact_absent "$rc" "$out" "$ctr"; then',
+        '      id_out=$(to 15 docker container inspect -f "{{.Id}}|{{.State.Status}}|{{.Name}}" "$exp_id" 2>&1 </dev/null)',
+        "      id_rc=$?",
+        "      if [[ $id_rc == 0 ]]; then",
+        '        printf "CHECK FAIL ownership:%s name absent but registered container_id still exists (%s)\\n" "$ctr" "${id_out:0:120}"',
+        "        RELEASE_FAIL=$((RELEASE_FAIL+1)); return",
+        '      elif [[ $id_rc == 124 ]] || ! is_exact_absent "$id_rc" "$id_out" "$exp_id"; then',
+        '        printf "CHECK UNKNOWN ownership:%s cannot verify registered id absent (rc=%s)\\n" "$ctr" "$id_rc"',
+        "        RELEASE_UNK=$((RELEASE_UNK+1)); return",
+        "      fi",
+        '      printf "CHECK OK pid:%s container=%s absent by name and id\\n" "$comp" "$ctr"; return',
+        "    fi",
+        '    printf "CHECK UNKNOWN pid:%s docker inspect failed (rc=%s): %s\\n" "$comp" "$rc" "${out:0:160}"; RELEASE_UNK=$((RELEASE_UNK+1)); return',
+        "  fi",
+        '  IFS="|" read -r cid st started <<< "$out"',
+        '  cid=$(printf "%s" "$cid" | tr "A-F" "a-f")',
+        '  if [[ ! $cid =~ ^[0-9a-f]{64}$ || -z $st || -z $started ]]; then',
+        '    printf "CHECK UNKNOWN pid:%s unexpected docker inspect output: %s\\n" "$comp" "${out:0:160}"; RELEASE_UNK=$((RELEASE_UNK+1)); return',
+        "  fi",
+        '  if [[ $cid != "$exp_id" || $started != "$exp_ts" ]]; then',
+        '    printf "CHECK FAIL ownership:%s mismatch actual=%s|%s expect=%s|%s\\n" "$ctr" "${cid:0:12}" "$started" "${exp_id:0:12}" "$exp_ts"',
+        "    OWNERSHIP_MISMATCH=1; RELEASE_FAIL=$((RELEASE_FAIL+1)); return",
+        "  fi",
+        '  case "$st" in',
+        '    exited|dead) printf "CHECK OK pid:%s container=%s status=%s\\n" "$comp" "$ctr" "$st"; return ;;',
+        "    running) ;;",
+        '    *) printf "CHECK FAIL pid:%s container=%s status=%s (not exited)\\n" "$comp" "$ctr" "$st"; RELEASE_FAIL=$((RELEASE_FAIL+1)); return ;;',
+        "  esac",
+        '  out=$(to 15 docker exec "$cid" bash -c \'',
+        '    export LC_ALL=C',
+        '    pf=$1; snap=$2',
+        '    if [[ ! -f $snap ]]; then echo "missing_pgid_snapshot:$snap"; exit 2; fi',
+        '    snap_raw=$(awk "{ sub(/\\r$/, \\"\\"); if (\\$0 ~ /^[ \\t]*$/) next; n++; line=\\$0 } END { if (n!=1) exit 1; if (line !~ /^PGID=[1-9][0-9]*\\|START_TICKS=[0-9]+\\|STARTED_AT=[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9][^|[:space:]]*$/) exit 1; split(line,a,\\"|\\"); sub(/^PGID=/,\\"\\",a[1]); sub(/^START_TICKS=/,\\"\\",a[2]); printf \\"%s|%s\\n\\", a[1], a[2]; exit 0 }" "$snap" 2>/dev/null) || { echo "invalid_pgid_snapshot:$snap"; exit 2; }',
+        '    IFS="|" read -r p st_ticks <<< "$snap_raw"',
+        '    if [[ -f $pf ]]; then',
+        '      p_only=$(awk "{ sub(/\\r$/, \\"\\"); if (\\$0 ~ /^[ \\t]*$/) next; n++; line=\\$0 } END { if (n==1 && line ~ /^[1-9][0-9]*$/) { print line; exit 0 } exit 1 }" "$pf" 2>/dev/null) || { echo "invalid_pid_file:$pf"; exit 2; }',
+        '      if [[ $p_only != "$p" ]]; then echo "pid_snapshot_mismatch:$p_only!=$p"; exit 2; fi',
+        '    fi',
+        '    if (( 10#$p <= 1 )); then echo "invalid_pgid:$p"; exit 2; fi',
+        '    e1=$(kill -0 -- "-$p" 2>&1); r1=$?',
+        '    e2=$(kill -0 -- "$p" 2>&1); r2=$?',
+        '    if (( r1 == 0 || r2 == 0 )); then',
+        '      if (( r2 == 0 )) && [[ -r "/proc/$p/stat" ]]; then',
+        '        cur_t=$(awk "{ sub(/^.*\\) /, \\"\\"); if (NF>=20 && \\$20 ~ /^[0-9]+$/) print \\$20 }" "/proc/$p/stat" 2>/dev/null || true)',
+        '        if [[ -n $cur_t && $cur_t != "$st_ticks" ]]; then',
+        '          has_o=0',
+        '          if (( r1 == 0 )); then',
+        '            while IFS= read -r sf; do',
+        '              [[ -r $sf ]] || continue',
+        '              op=${sf#/proc/}; op=${op%/stat}',
+        '              [[ $op =~ ^[0-9]+$ ]] || continue',
+        '              [[ $op == "$p" ]] && continue',
+        '              read -r sp st < <(awk "{ sub(/^.*\\) /, \\"\\"); if (NF>=20) print \\$3, \\$20 }" "$sf" 2>/dev/null || true)',
+        '              if [[ $sp == "$p" && $st =~ ^[0-9]+$ ]] && (( 10#$st >= 10#$st_ticks )); then has_o=1; break; fi',
+        '            done < <(find /proc -maxdepth 2 -name stat 2>/dev/null)',
+        '          fi',
+        '          if (( has_o == 0 )); then echo "reused_pgid:$p(snap=$st_ticks,cur=$cur_t)"; exit 0; fi',
+        '        fi',
+        '      fi',
+        '      if (( r1 == 0 )); then echo "alive_pgid:-$p"; exit 1; fi',
+        '      echo "alive_pid:$p"; exit 1',
+        '    fi',
+        '    l1=$(printf "%s" "$e1" | tr "A-Z" "a-z"); l2=$(printf "%s" "$e2" | tr "A-Z" "a-z")',
+        '    if [[ $l1 == *"no such process"* && $l2 == *"no such process"* ]]; then echo "exited_pgid:-$p"; exit 0; fi',
+        '    echo "unverifiable_pgid:-$p/$p:$e1|$e2"; exit 2',
+        "  ' _ \"$pf\" \"$snap\" 2>&1 </dev/null)",
+        "  rc=$?",
+        "  case $rc in",
+        '    0) printf "CHECK OK pid:%s %s\\n" "$comp" "$out" ;;',
+        '    1) printf "CHECK FAIL pid:%s still running (%s)\\n" "$comp" "$out"; RELEASE_FAIL=$((RELEASE_FAIL+1)) ;;',
+        '    *) printf "CHECK UNKNOWN pid:%s rc=%s %s\\n" "$comp" "$rc" "${out:0:160}"; RELEASE_UNK=$((RELEASE_UNK+1)) ;;',
+        "  esac",
+        "}",
+        "check_port_free() {",
+        "  local p=$1 ss_out='' ss_rc=1 line='' hex f prc=0 detail=''",
+        '  local tcp_path="${PROC_NET_TCP:-/proc/net/tcp}" tcp6_path="${PROC_NET_TCP6:-/proc/net/tcp6}" ipv6_dis_path="${PROC_DISABLE_IPV6:-/proc/sys/net/ipv6/conf/all/disable_ipv6}" ipv6_disabled="0"',
+        "  if have ss; then",
+        '    ss_out=$(to 15 ss -ltnH "sport = :$p" 2>&1 </dev/null)',
+        "    ss_rc=$?",
+        "    if [[ $ss_rc == 0 ]]; then",
+        '      line=$(printf "%s\\n" "$ss_out" | awk \'{ sub(/\\r$/, "") } !/^[ \\t]*$/ { print; exit }\')',
+        '      if [[ -n $line ]]; then printf "CHECK FAIL port:%s still listening (%s)\\n" "$p" "$line"; RELEASE_FAIL=$((RELEASE_FAIL+1));',
+        '      else printf "CHECK OK port:%s released\\n" "$p"; fi',
+        "      return",
+        "    fi",
+        "  fi",
+        '  [[ -r $ipv6_dis_path ]] && ipv6_disabled=$(cat "$ipv6_dis_path" 2>/dev/null || echo 0)',
+        '  if [[ -r $tcp_path ]] && [[ $ipv6_disabled == "1" || -r $tcp6_path ]]; then',
+        '    printf -v hex "%04X" "$((10#$p))"',
+        '    for f in "$tcp_path" "$tcp6_path"; do',
+        '      [[ $f == "$tcp6_path" && $ipv6_disabled == "1" ]] && continue',
+        '      detail=$(awk -v hex="$hex" -v fn="${f##*/}" \'',
+        '        NR==1 { sub(/\\r$/, ""); if ($0 !~ /^[ \\t]*sl[ \\t]+local_address[ \\t]+rem_address[ \\t]+st([ \\t]|$)/) { bad=1; exit 2 } hdr=1; next }',
+        '        { sub(/\\r$/, ""); if ($0 ~ /^[ \\t]*$/) next; if (NF<4 || $1 !~ /^[0-9]+:$/ || $2 !~ /^[0-9A-Fa-f]+:[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/ || $4 !~ /^[0-9A-Fa-f][0-9A-Fa-f]$/) { bad=1; exit 2 }',
+        '          split($2, parts, ":"); if (toupper($4)=="0A" && toupper(parts[2])==hex) { printf "%s:%s\\n", fn, $2; found=1; exit 1 } }',
+        '        END { if (found) exit 1; if (bad || !hdr) exit 2; exit 0 }\' "$f" 2>/dev/null)',
+        "      prc=$?",
+        '      if [[ $prc == 1 ]]; then line="$detail"; break; elif [[ $prc != 0 ]]; then prc=2; break; fi',
+        "    done",
+        '    if [[ $prc == 1 ]]; then printf "CHECK FAIL port:%s still listening (%s)\\n" "$p" "$line"; RELEASE_FAIL=$((RELEASE_FAIL+1));',
+        '    elif [[ $prc == 0 ]]; then printf "CHECK OK port:%s released (/proc/net/tcp)\\n" "$p";',
+        '    else printf "CHECK UNKNOWN port:%s /proc/net/tcp{,6} empty or malformed\\n" "$p"; RELEASE_UNK=$((RELEASE_UNK+1)); fi',
+        "  elif have ss; then",
+        '    printf "CHECK UNKNOWN port:%s ss failed (rc=%s: %s) and /proc/net/tcp{,6} incomplete/unavailable\\n" "$p" "$ss_rc" "${ss_out:0:120}"; RELEASE_UNK=$((RELEASE_UNK+1))',
+        "  else",
+        '    printf "CHECK UNKNOWN port:%s neither ss nor complete /proc/net/tcp{,6} available\\n" "$p"; RELEASE_UNK=$((RELEASE_UNK+1))',
+        "  fi",
+        "}",
+    ]
+    for ctr, comp, pf, snap, ownerf in pid_checks:
+        L.append(f"check_own_pid {q(ctr)} {q(comp)} {q(pf)} {q(snap)} {q(ownerf)}")
+    L += [
+        "for p in $PORTS; do check_port_free \"$p\"; done",
+        "main </dev/null",
+        'if (( OWNERSHIP_MISMATCH > 0 )); then',
+        '  printf "SUMMARY release_fail=%d release_unk=%d card_busy=%d card_unk=%d\\nSTATE=ownership_mismatch\\n" "$RELEASE_FAIL" "$RELEASE_UNK" "$BUSY" "$UNK"',
+        "  exit 3",
+        "fi",
+        'if (( RELEASE_FAIL > 0 || RELEASE_UNK > 0 || BUSY > 0 || UNK > 0 )); then',
+        '  printf "SUMMARY release_fail=%d release_unk=%d card_busy=%d card_unk=%d\\nSTATE=cleanup_pending\\n" "$RELEASE_FAIL" "$RELEASE_UNK" "$BUSY" "$UNK"',
+        "  exit 1",
+        "fi",
+        'printf "SUMMARY release_fail=0 release_unk=0 card_busy=0 card_unk=0\\nSTATE=released\\n"',
+    ]
+    return "\n".join(L) + "\n"
 
 
 
@@ -1867,6 +2915,12 @@ def prepare_dirs_cmd(cfg: Config) -> str:
     return "mkdir -p " + " ".join(q(d) for d in dirs) + " && " + checks + " && echo prepared"
 
 
+STRICT_OWNER_AWK = (
+    r"""awk '{ sub(/\r$/, ""); if ($0 ~ /^[ \t]*$/) next; n++; line=$0 } """
+    r"""END { if (n!=1) exit 1; if (split(line, a, "|")!=2) exit 1; if (length(a[1])!=64 || a[1] !~ /^[0-9a-fA-F]+$/) exit 1; if (a[2] !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9][^|[:space:]]*$/) exit 1; print line; exit 0 }'"""
+)
+
+
 def component_cmds(cfg: Config, container: str, name: str, ready_port: int | None = None) -> dict:
     p = script_paths(cfg, name)
     alive_inner = (f"p=$(cat {q(p['pid_file'])} 2>/dev/null) && "
@@ -1880,11 +2934,25 @@ def component_cmds(cfg: Config, container: str, name: str, ready_port: int | Non
                         f"grep -vF {q(KNOWN_NONFATAL_ERROR_PATTERN)} | tail -n 20")
     warning_scan_inner = (f"grep -nF {q(KNOWN_NONFATAL_ERROR_PATTERN)} {q(p['log'])} 2>/dev/null | "
                           "tail -n 20")
+    owner_file = f"{cfg.deploy_dir}/run/{container}.owner"
+    guarded_stop_inner = (
+        f"owner_file={q(owner_file)}; "
+        'if [[ ! -f $owner_file ]]; then printf "%s\\n" "refuse stop: missing owner record" >&2; exit 3; fi; '
+        f'owner_raw=$({STRICT_OWNER_AWK} "$owner_file" 2>/dev/null) || {{ printf "%s\\n" "refuse stop: malformed or multi-line owner record" >&2; exit 3; }}; '
+        'IFS="|" read -r exp_id exp_ts <<< "$owner_raw"; '
+        'exp_id=$(printf "%s" "$exp_id" | tr "A-F" "a-f"); '
+        f"out=$(docker container inspect -f '{{{{.Id}}}}|{{{{.State.StartedAt}}}}' {q(container)} 2>&1) || {{ printf 'inspect failed: %s\\n' \"$out\" >&2; exit 2; }}; "
+        'IFS="|" read -r act_id act_ts <<< "$out"; '
+        'act_id=$(printf "%s" "$act_id" | tr "A-F" "a-f"); '
+        'if [[ ! $act_id =~ ^[0-9a-f]{64}$ || ! $act_ts =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^|[:space:]]*$ || $act_id != "$exp_id" || $act_ts != "$exp_ts" ]]; then '
+        'printf "refuse stop: ownership mismatch actual=%s|%s expect=%s|%s\\n" "$act_id" "$act_ts" "$exp_id" "$exp_ts" >&2; exit 3; fi; '
+        f"docker exec \"$act_id\" bash {q(cfg.deploy_dir + '/scripts/stop.sh')} {q(name)}"
+    )
     return {
         "container": container,
         "script": p["script"], "log": p["log"], "pid_file": p["pid_file"],
         "launch_cmd": f"docker exec -d {q(container)} setsid bash {q(p['script'])}",
-        "stop_cmd": f"docker exec {q(container)} bash {q(cfg.deploy_dir + '/scripts/stop.sh')} {q(name)}",
+        "stop_cmd": f"bash -c {q(guarded_stop_inner)}",
         "alive_cmd": dexec(container, alive_inner),
         "ready_cmd": dexec(container, ready_inner),
         "error_scan_cmd": dexec(container, fatal_scan_inner),
@@ -1892,22 +2960,55 @@ def component_cmds(cfg: Config, container: str, name: str, ready_port: int | Non
     }
 
 
-# Prints the body, then "<http code> ok" or "<http code> failed=<any non-empty *fail* field>".
+# Prints the body, then "<http code> ok" (exit 0) or "<http code> failed=..." (exit 1).
 FLUSH_CHECK = r"""r=$(curl -s -X POST -m 30 -w '\n%{{http_code}}' {url}/flush_cache); echo "${{r%$'\n'*}}"
-python - "${{r##*$'\n'}}" "${{r%$'\n'*}}" <<'PY'
+python - "${{r##*$'\n'}}" "${{r%$'\n'*}}" {expected_workers} <<'PY'
 import json, sys
-code, body = sys.argv[1:]
+code, body, exp_s = sys.argv[1], sys.argv[2], sys.argv[3]
+exp_w = int(exp_s)
+if code != "200":
+    print(code, "failed=http_status")
+    sys.exit(1)
 try:
     d = json.loads(body)
 except ValueError:
-    d = None
-fails = {{k: v for k, v in d.items() if "fail" in k.lower() and v}} if isinstance(d, dict) else {{}}
-print(code, f"failed={{fails}}" if fails else ("ok" if code == "200" else "bad"))
+    print(code, "failed=invalid_json")
+    sys.exit(1)
+if not isinstance(d, dict):
+    print(code, "failed=non_object_json")
+    sys.exit(1)
+if d.get("success") is False or d.get("ok") is False or str(d.get("status", "")).lower() in ("error", "failed"):
+    print(code, f"failed={{d}}")
+    sys.exit(1)
+errs = {{k: v for k, v in d.items() if ("fail" in k.lower() or "error" in k.lower()) and v}}
+if errs:
+    print(code, f"failed={{errs}}")
+    sys.exit(1)
+wf = d.get("workers_flushed")
+if exp_w > 0:
+    if wf is None:
+        print(code, f"failed=missing_workers_flushed(expect={{exp_w}})")
+        sys.exit(1)
+    if type(wf) is not int or wf != exp_w:
+        print(code, f"failed=workers_flushed({{wf}}!={{exp_w}})")
+        sys.exit(1)
+    print(code, "ok")
+    sys.exit(0)
+confirmed = (
+    d.get("success") is True
+    or d.get("ok") is True
+    or str(d.get("status", "")).lower() in ("ok", "success", "flushed")
+    or ("cache flushed" in str(d.get("message", "")).lower())
+)
+if not confirmed:
+    print(code, f"failed=unconfirmed_response({{d}})")
+    sys.exit(1)
+print(code, "ok")
 PY"""
 
 
 def health_cmd(container: str, ip: str, port: int) -> str:
-    return dexec(container, f"curl -s -o /dev/null -w '%{{http_code}}' -m {HEALTH_CURL_TIMEOUT_S} http://{ip}:{port}/health")
+    return dexec(container, f"curl -s -o /dev/null -w '%{{http_code}}' -m {HEALTH_CURL_TIMEOUT_S} http://{_url_host(ip)}:{port}/health")
 
 
 LISTEN_CHECK = (
@@ -1953,7 +3054,9 @@ def upload_check_cmd(cfg: Config, node: Node) -> str:
     return " && ".join(checks) + " && echo uploads_ok"
 
 
-def build_plan(cfg: Config, out: Path, preflights: dict, diags: dict, cards: dict) -> dict:
+def build_plan(cfg: Config, out: Path, preflights: dict, diags: dict, cards: dict,
+               stop_verifies: dict | None = None, *, render_id: str | None = None,
+               params_sha256: str | None = None) -> dict:
     dd = cfg.deploy_dir
     p1 = cfg.p1
     p1node = cfg.p1_node
@@ -1966,6 +3069,15 @@ def build_plan(cfg: Config, out: Path, preflights: dict, diags: dict, cards: dic
         image_tools += "; " + MOONCAKE_TOOLS_CHECK
     plan = {
         "prefix": cfg.prefix, "deploy_dir": dd, "served_model_name": cfg.served,
+        "render_id": render_id,
+        "params_sha256": params_sha256,
+        "scenario": {
+            "purpose": cfg.scenario_purpose,
+            "min_context_length": cfg.min_context_length,
+            "target_concurrency": cfg.target_concurrency,
+            "target_concurrency_scope": cfg.target_concurrency_scope,
+            "allow_pd_mismatch": list(cfg.allow_pd_mismatch),
+        },
         "image": {
             "ref": cfg.image_ref, "pull_policy": cfg.pull_policy,
             "check_cmd": f"docker image inspect {q(cfg.image_ref)} -f '{{{{.Id}}}}'",
@@ -1978,13 +3090,16 @@ def build_plan(cfg: Config, out: Path, preflights: dict, diags: dict, cards: dic
     }
     diag_b64 = {a: base64.b64encode(t.encode("utf-8")).decode("ascii") for a, t in diags.items()}
     cards_b64 = {a: base64.b64encode(t.encode("utf-8")).decode("ascii") for a, t in cards.items()}
+    stop_verifies = stop_verifies or {n.alias: stop_verify_script(cfg, n) for n in cfg.used_nodes}
+    stop_verify_b64 = {a: base64.b64encode(t.encode("utf-8")).decode("ascii") for a, t in stop_verifies.items()}
     for node in cfg.used_nodes:
         b64 = base64.b64encode(preflights[node.alias].encode("utf-8")).decode("ascii")
         plan["nodes"].append({
             "alias": node.alias, "target": node.target, "ip": node.ip,
-            "cards_check_cmd": f"echo {cards_b64[node.alias]} | base64 -d | bash",
-            "preflight_cmd": f"echo {b64} | base64 -d | bash",
-            "diag_cmd": f"echo {diag_b64[node.alias]} | base64 -d | bash",
+            "cards_check_cmd": f"bash -o pipefail -c 'echo {cards_b64[node.alias]} | base64 -d | bash'",
+            "preflight_cmd": f"bash -o pipefail -c 'echo {b64} | base64 -d | bash'",
+            "diag_cmd": f"bash -o pipefail -c 'echo {diag_b64[node.alias]} | base64 -d | bash'",
+            "stop_verify_cmd": f"bash -o pipefail -c 'echo {stop_verify_b64[node.alias]} | base64 -d | bash'",
             "prepare_dirs_cmd": prepare_dirs_cmd(cfg),
             "upload_check_cmd": upload_check_cmd(cfg, node),
             "containers": [i.name for i, m in cfg.members_on(node.alias)],
@@ -2003,20 +3118,236 @@ def build_plan(cfg: Config, out: Path, preflights: dict, diags: dict, cards: dic
             w = f"{dd}/logs/.w_{c}"
             write_inner = (f"test -d {q(dd + '/scripts')} && test -d {q(dd + '/logs')} && "
                            f"test -d {q(dd + '/run')} && touch {q(w)} && rm {q(w)} && echo writable")
+            owner_file = f"{dd}/run/{c}.owner"
+            record_owner_inner = (
+                f"owner_file={q(owner_file)}; "
+                f"mkdir -p {q(dd + '/run')}; "
+                f"out=$(docker container inspect -f '{{{{.Id}}}}|{{{{.State.StartedAt}}}}' {q(c)} 2>&1) || {{ printf 'inspect failed: %s\\n' \"$out\" >&2; exit 2; }}; "
+                'IFS="|" read -r act_id act_ts <<< "$out"; '
+                'act_id=$(printf "%s" "$act_id" | tr "A-F" "a-f"); '
+                'if [[ ! $act_id =~ ^[0-9a-f]{64}$ || ! $act_ts =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^|[:space:]]*$ ]]; then '
+                'printf "invalid inspect output: %s\\n" "$out" >&2; exit 2; fi; '
+                'actual_rec="${act_id}|${act_ts}"; '
+                'if ( set -C; printf "%s\\n" "$actual_rec" > "$owner_file" ) 2>/dev/null; then '
+                'printf "%s\\n" "$actual_rec"; exit 0; fi; '
+                f'prev_raw=$({STRICT_OWNER_AWK} "$owner_file" 2>/dev/null) || {{ printf "refuse overwrite malformed owner record (%s)\\n" "$owner_file" >&2; exit 3; }}; '
+                'IFS="|" read -r prev_id prev_ts <<< "$prev_raw"; '
+                'prev_id=$(printf "%s" "$prev_id" | tr "A-F" "a-f"); '
+                'if [[ $prev_id == "$act_id" && $prev_ts == "$act_ts" ]]; then printf "%s\\n" "$actual_rec"; exit 0; fi; '
+                'printf "refuse overwrite existing owner record (%s): existing=%s|%s actual=%s|%s\\n" "$owner_file" "$prev_id" "$prev_ts" "$act_id" "$act_ts" >&2; exit 3'
+            )
+            ownership_check_inner = (
+                f"owner_file={q(owner_file)}; "
+                'if [[ ! -f $owner_file ]]; then echo "STATE=unknown reason=missing_owner_file"; exit 2; fi; '
+                f'owner_raw=$({STRICT_OWNER_AWK} "$owner_file" 2>/dev/null) || {{ echo "STATE=unknown reason=malformed_owner_file"; exit 2; }}; '
+                'IFS="|" read -r exp_id exp_ts <<< "$owner_raw"; '
+                'exp_id=$(printf "%s" "$exp_id" | tr "A-F" "a-f"); '
+                f"out=$(docker container inspect -f '{{{{.Id}}}}|{{{{.State.StartedAt}}}}' {q(c)} 2>&1) || {{ printf 'STATE=unknown reason=%s\\n' \"$out\"; exit 2; }}; "
+                'IFS="|" read -r act_id act_ts <<< "$out"; '
+                'act_id=$(printf "%s" "$act_id" | tr "A-F" "a-f"); '
+                'if [[ ! $act_id =~ ^[0-9a-f]{64}$ || ! $act_ts =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^|[:space:]]*$ ]]; then '
+                'printf "STATE=unknown reason=invalid_inspect:%s\\n" "$out"; exit 2; fi; '
+                'if [[ $act_id == "$exp_id" && $act_ts == "$exp_ts" ]]; then printf "STATE=ownership_ok id=%s\\n" "$act_id"; exit 0; '
+                'else printf "STATE=ownership_mismatch actual=%s|%s expect=%s|%s\\n" "$act_id" "$act_ts" "$exp_id" "$exp_ts"; exit 3; fi'
+            )
+            guarded_rm_inner = (
+                f"owner_file={q(owner_file)}; "
+                'if [[ ! -f $owner_file ]]; then printf "%s\\n" "refuse rm: missing owner record; verify container Id manually" >&2; exit 3; fi; '
+                f'owner_raw=$({STRICT_OWNER_AWK} "$owner_file" 2>/dev/null) || {{ printf "%s\\n" "refuse rm: malformed or multi-line owner record" >&2; exit 3; }}; '
+                'IFS="|" read -r exp_id exp_ts <<< "$owner_raw"; '
+                'exp_id=$(printf "%s" "$exp_id" | tr "A-F" "a-f"); '
+                f"out=$(docker container inspect -f '{{{{.Id}}}}|{{{{.State.StartedAt}}}}' {q(c)} 2>&1) || {{ printf 'inspect failed: %s\\n' \"$out\" >&2; exit 2; }}; "
+                'IFS="|" read -r act_id act_ts <<< "$out"; '
+                'act_id=$(printf "%s" "$act_id" | tr "A-F" "a-f"); '
+                'if [[ ! $act_id =~ ^[0-9a-f]{64}$ || ! $act_ts =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^|[:space:]]*$ || $act_id != "$exp_id" || $act_ts != "$exp_ts" ]]; then '
+                'printf "refuse rm: ownership mismatch actual=%s|%s expect=%s|%s\\n" "$act_id" "$act_ts" "$exp_id" "$exp_ts" >&2; exit 3; fi; '
+                'docker rm -f "$act_id" && rm -f "$owner_file"'
+            )
             plan["containers"].append({
                 "name": c, "node": node.alias, "target": node.target,
+                "owner_file": owner_file,
                 "run_cmd": " ".join(docker_run_tokens(cfg, c)),
                 "start_cmd": f"docker start {q(c)}",
-                "rm_cmd": f"docker rm -f {q(c)}",
+                "record_owner_cmd": f"bash -c {q(record_owner_inner)}",
+                "ownership_check_cmd": f"bash -c {q(ownership_check_inner)}",
+                "rm_cmd": f"bash -c {q(guarded_rm_inner)}",
                 "tools_check_cmd": dexec(c, tools, "bash -lc"),
                 "write_check_cmd": dexec(c, write_inner),
             })
             cmds = component_cmds(cfg, c, m.name, i.port if m.rank == 0 else None)
             if m.rank != 0:  # node_rank >= 1 skips warmup and never logs the ready marker; rank0 ready covers it
                 cmds["ready_cmd"] = None
+            min_ctx_check = cfg.min_context_length if (cfg.scenario_purpose == "target" and cfg.min_context_length) else 0
+            cap_awk = (
+                'function cnt_open(s,  t) { t = s; return gsub(/\\(/, "", t) }\n'
+                'function cnt_close(s,  t) { t = s; return gsub(/\\)/, "", t) }\n'
+                'function parse_num(seg,  tok, rest) {\n'
+                '  if (!match(seg, /^[0-9][0-9,]*/)) return ""\n'
+                '  tok = substr(seg, 1, RLENGTH)\n'
+                '  rest = substr(seg, RLENGTH + 1)\n'
+                '  if (tok ~ /,$/ && rest !~ /^[0-9]/) {\n'
+                '    sub(/,$/, "", tok)\n'
+                '    rest = "," rest\n'
+                '  }\n'
+                '  if (rest ~ /^[0-9A-Za-z_]/ || rest ~ /^\\.[0-9]/) return ""\n'
+                '  if (tok !~ /^[1-9][0-9]*$/ && tok !~ /^[1-9][0-9]?[0-9]?(,[0-9][0-9][0-9])+$/) return ""\n'
+                '  gsub(/,/, "", tok)\n'
+                '  return tok\n'
+                '}\n'
+                '{\n'
+                '  if (skip > 0) {\n'
+                '    skip += cnt_open($0) - cnt_close($0)\n'
+                '    if (skip < 0) skip = 0\n'
+                '    next\n'
+                '  }\n'
+                '  if ($0 ~ /(ServerArgs|Namespace|parsed_args|launch_args)[[:space:]]*\\(/ || $0 ~ /^[[:space:]]*args=/) {\n'
+                '    d = cnt_open($0) - cnt_close($0)\n'
+                '    if (d > 0) skip = d\n'
+                '    next\n'
+                '  }\n'
+                '  low = tolower($0)\n'
+                '  if (low !~ /context_len[a-z_]*[[:space:]]*[=:][[:space:]]*none/ && match($0, /(context_len|context_length|max_context_len|max_model_len)[a-z_]*([[:space:]]*[=:][[:space:]]*|[[:space:]]+)/)) {\n'
+                '    cseg = substr($0, RSTART + RLENGTH)\n'
+                '    v = parse_num(cseg)\n'
+                '    if (v != "") {\n'
+                '      ctx_n++; ctx_lines[ctx_n] = NR ":" $0\n'
+                '      if (!(v in ctx_seen)) { ctx_seen[v] = NR; ctx_uniq++; ctx_last = v }\n'
+                '    } else if (cseg ~ /^[0-9]/) {\n'
+                '      ctx_bad++; ctx_bad_lines[ctx_bad] = NR ":" $0\n'
+                '    }\n'
+                '  }\n'
+                '  if ($0 ~ /KV Cache is allocated|GPU KV cache size|total_num_kv_tokens/) {\n'
+                '    v = ""\n'
+                '    if ($0 ~ /#tokens/) {\n'
+                '      if (match($0, /#tokens[[:space:]]*([=:][[:space:]]*|[[:space:]]+)/)) {\n'
+                '        v = parse_num(substr($0, RSTART + RLENGTH))\n'
+                '      }\n'
+                '    } else if ($0 ~ /total_num_kv_tokens/) {\n'
+                '      if (match($0, /total_num_kv_tokens([[:space:]]*[=:][[:space:]]*|[[:space:]]+)/)) {\n'
+                '        v = parse_num(substr($0, RSTART + RLENGTH))\n'
+                '      }\n'
+                '    } else if ($0 ~ /GPU KV cache size/) {\n'
+                '      if (match($0, /GPU KV cache size[[:space:]]*([=:][[:space:]]*|[[:space:]]+)/)) {\n'
+                '        v = parse_num(substr($0, RSTART + RLENGTH))\n'
+                '      }\n'
+                '    } else if (match($0, /KV Cache is allocated[[:space:]]*([.:=][[:space:]]*|[[:space:]]+)/)) {\n'
+                '      v = parse_num(substr($0, RSTART + RLENGTH))\n'
+                '    }\n'
+                '    if (v != "") {\n'
+                '      kva_n++; kva_lines[kva_n] = NR ":" $0\n'
+                '      if (!(v in kva_seen)) { kva_seen[v] = NR; kva_uniq++; kva_last = v }\n'
+                '    } else {\n'
+                '      kva_bad++; kva_bad_lines[kva_bad] = NR ":" $0\n'
+                '    }\n'
+                '  } else if (low !~ /max_total_num_tokens[[:space:]]*[=:][[:space:]]*none/ && match($0, /max_total_num_tokens([[:space:]]*[=:][[:space:]]*|[[:space:]]+)/)) {\n'
+                '    v = parse_num(substr($0, RSTART + RLENGTH))\n'
+                '    if (v != "") {\n'
+                '      kvc_n++; kvc_lines[kvc_n] = NR ":" $0\n'
+                '      if (!(v in kvc_seen)) { kvc_seen[v] = NR; kvc_uniq++; kvc_last = v }\n'
+                '    } else {\n'
+                '      kvc_bad++; kvc_bad_lines[kvc_bad] = NR ":" $0\n'
+                '    }\n'
+                '  }\n'
+                '  if ($0 ~ /(hicache_attached|enable_hierarchical_cache)[[:space:]]*[=:][[:space:]]*(True|False|true|false)/) {\n'
+                '    hc_n++; hc_lines[hc_n] = NR ":" $0\n'
+                '  }\n'
+                '}\n'
+                'END {\n'
+                '  if (ctx_n > 0) {\n'
+                '    print "=== context ==="\n'
+                '    s = (ctx_n > 5 ? ctx_n - 4 : 1)\n'
+                '    for (i = s; i <= ctx_n; i++) print ctx_lines[i]\n'
+                '  }\n'
+                '  if (ctx_bad > 0) {\n'
+                '    print "=== context (malformed) ==="\n'
+                '    s = (ctx_bad > 5 ? ctx_bad - 4 : 1)\n'
+                '    for (i = s; i <= ctx_bad; i++) print ctx_bad_lines[i]\n'
+                '  }\n'
+                '  if (kva_n > 0) {\n'
+                '    print "=== kv_cache (actual_alloc) ==="\n'
+                '    s = (kva_n > 5 ? kva_n - 4 : 1)\n'
+                '    for (i = s; i <= kva_n; i++) print kva_lines[i]\n'
+                '  }\n'
+                '  if (kva_bad > 0) {\n'
+                '    print "=== kv_cache (malformed_actual_alloc) ==="\n'
+                '    s = (kva_bad > 5 ? kva_bad - 4 : 1)\n'
+                '    for (i = s; i <= kva_bad; i++) print kva_bad_lines[i]\n'
+                '  }\n'
+                '  if (kvc_n > 0) {\n'
+                '    print "=== kv_cache (config_cap) ==="\n'
+                '    s = (kvc_n > 5 ? kvc_n - 4 : 1)\n'
+                '    for (i = s; i <= kvc_n; i++) print kvc_lines[i]\n'
+                '  }\n'
+                '  if (kvc_bad > 0) {\n'
+                '    print "=== kv_cache (malformed_config_cap) ==="\n'
+                '    s = (kvc_bad > 5 ? kvc_bad - 4 : 1)\n'
+                '    for (i = s; i <= kvc_bad; i++) print kvc_bad_lines[i]\n'
+                '  }\n'
+                '  if (hc_n > 0) {\n'
+                '    print "=== hicache ==="\n'
+                '    s = (hc_n > 5 ? hc_n - 4 : 1)\n'
+                '    for (i = s; i <= hc_n; i++) print hc_lines[i]\n'
+                '  }\n'
+                '  if (ctx_bad > 0) {\n'
+                '    print "CAPACITY_STATUS=INCONCLUSIVE reason=malformed_context_marker"\n'
+                '    exit 2\n'
+                '  }\n'
+                '  if (kva_bad > 0) {\n'
+                '    print "CAPACITY_STATUS=INCONCLUSIVE reason=malformed_actual_kv_marker"\n'
+                '    exit 2\n'
+                '  }\n'
+                '  if (ctx_n == 0 || (kva_n == 0 && kvc_n == 0)) {\n'
+                '    if (kvc_bad > 0) {\n'
+                '      print "CAPACITY_STATUS=INCONCLUSIVE reason=malformed_numeric_kv_marker"\n'
+                '    } else {\n'
+                '      print "CAPACITY_STATUS=INCONCLUSIVE reason=missing_runtime_numeric_context_or_kv_markers"\n'
+                '    }\n'
+                '    exit 2\n'
+                '  }\n'
+                '  if (ctx_uniq > 1) {\n'
+                '    print "CAPACITY_STATUS=INCONCLUSIVE reason=conflicting_context_markers"\n'
+                '    exit 2\n'
+                '  }\n'
+                '  if (kva_n > 0) {\n'
+                '    if (kva_uniq > 1) {\n'
+                '      print "CAPACITY_STATUS=INCONCLUSIVE reason=conflicting_kv_alloc_markers"\n'
+                '      exit 2\n'
+                '    }\n'
+                '    kv_src = "actual_alloc"; obs_kv = kva_last\n'
+                '  } else {\n'
+                '    if (kvc_bad > 0) {\n'
+                '      print "CAPACITY_STATUS=INCONCLUSIVE reason=malformed_kv_cap_marker"\n'
+                '      exit 2\n'
+                '    }\n'
+                '    if (kvc_uniq > 1) {\n'
+                '      print "CAPACITY_STATUS=INCONCLUSIVE reason=conflicting_kv_cap_markers"\n'
+                '      exit 2\n'
+                '    }\n'
+                '    if ((min_ctx + 0) > 0) {\n'
+                '      printf "CAPACITY_STATUS=INCONCLUSIVE reason=only_config_cap_without_actual_kv_alloc observed_config_cap=%s min_context_length=%s\\n", kvc_last, min_ctx\n'
+                '      exit 2\n'
+                '    }\n'
+                '    kv_src = "config_cap"; obs_kv = kvc_last\n'
+                '  }\n'
+                '  obs_ctx = ctx_last\n'
+                '  if ((min_ctx + 0) > 0 && ((obs_ctx + 0) < (min_ctx + 0) || (obs_kv + 0) < (min_ctx + 0))) {\n'
+                '    printf "CAPACITY_STATUS=FAIL_THRESHOLD observed_context_len=%s observed_kv_tokens=%s kv_source=%s min_context_length=%s\\n", obs_ctx, obs_kv, kv_src, min_ctx\n'
+                '    exit 1\n'
+                '  }\n'
+                '  printf "CAPACITY_STATUS=EXTRACTED observed_context_len=%s observed_kv_tokens=%s kv_source=%s\\n", obs_ctx, obs_kv, kv_src\n'
+                '  exit 0\n'
+                '}\n'
+            )
+            cap_inner = (
+                "export LC_ALL=C; "
+                f"log={q(cmds['log'])}; min_ctx={min_ctx_check}; "
+                "if [[ ! -s $log ]]; then echo 'CAPACITY_STATUS=INCONCLUSIVE reason=log_missing_or_empty'; exit 2; fi; "
+                f"awk -v min_ctx=\"$min_ctx\" {q(cap_awk)} \"$log\""
+            )
             members.append({
                 "rank": m.rank, "node": node.alias, "target": node.target, "ip": node.ip,
                 "cards": m.cards, **cmds,
+                "log_capacity_cmd": dexec(c, cap_inner) if m.rank == 0 else None,
                 "mooncake_ok_cmd": (dexec(c, f"grep -c 'Mooncake store setup successfully' {q(cmds['log'])}")
                                     if i.role == "prefill" and cfg.mooncake_enabled else None),
                 "mooncake_expected": (len(m.cards)
@@ -2051,7 +3382,7 @@ def build_plan(cfg: Config, out: Path, preflights: dict, diags: dict, cards: dic
         "hicache_enabled": cfg.features["hicache"],
     }
     rt = component_cmds(cfg, p1.name, "router")
-    url = f"http://{p1node.ip}:{cfg.router_port}"
+    url = f"http://{_url_host(p1node.ip)}:{cfg.router_port}"
     plan["router"] = {
         "container": rt["container"], "target": p1node.target, "url": url,
         "port": cfg.router_port, "launch_cmd": rt["launch_cmd"], "stop_cmd": rt["stop_cmd"],
@@ -2059,13 +3390,60 @@ def build_plan(cfg: Config, out: Path, preflights: dict, diags: dict, cards: dic
         "health_cmd": health_cmd(p1.name, p1node.ip, cfg.router_port),
         "flush_cache_cmd": (f"docker exec {q(p1.name)} bash -lc "
                             f"{q(f'curl -sS -X POST -m 30 {url}/flush_cache')}"),
-        "flush_cache_check_cmd": dexec(p1.name, FLUSH_CHECK.format(url=url)),
+        "flush_cache_check_cmd": dexec(p1.name, FLUSH_CHECK.format(url=url, expected_workers=len(cfg.instances))),
         "expected_workers": len(cfg.instances),
         "workers_check_cmd": dexec(p1.name, (
-            f"b=$(curl -s -m 5 {url}/workers; curl -s -m 5 {url}/list_workers); miss=; "
-            f"for u in {' '.join(worker_urls(cfg))}; do "
-            'grep -qF "$u" <<<"$b" || miss="$miss $u"; done; '
-            '[[ -z $miss ]] && echo registered || echo "missing:$miss"')),
+            f"b1=$(curl -s -m 5 {url}/workers || true); b2=$(curl -s -m 5 {url}/list_workers || true); "
+            f"python - \"$b1\" \"$b2\" {' '.join(q(u) for u in worker_urls(cfg))} <<'PY'\n"
+            "import json, re, sys\n"
+            "bodies = sys.argv[1:3]\n"
+            "expected = [u.rstrip('/') for u in sys.argv[3:]]\n"
+            "found = {}\n"
+            "bad_status = {'unhealthy', 'dead', 'down', 'failed', 'error', 'offline', 'starting', 'initializing', 'not_ready', 'draining', 'inactive'}\n"
+            "bad_key_re = re.compile(r'(?:unhealthy|dead|fail|error|removed|offline|down|inactive|draining)', re.I)\n"
+            "def is_falsey_health(val):\n"
+            "    return val is False or (isinstance(val, str) and val.strip().lower() in ('false', '0', 'no'))\n"
+            "def walk(obj, unhealthy_ctx=False):\n"
+            "    if isinstance(obj, str):\n"
+            "        u = obj.rstrip('/')\n"
+            "        if u.startswith(('http://', 'https://')):\n"
+            "            found[u] = False if unhealthy_ctx else found.get(u, True)\n"
+            "    elif isinstance(obj, list):\n"
+            "        for x in obj: walk(x, unhealthy_ctx)\n"
+            "    elif isinstance(obj, dict):\n"
+            "        url_val = obj.get('url') or obj.get('worker_url') or obj.get('endpoint')\n"
+            "        if isinstance(url_val, str):\n"
+            "            u = url_val.rstrip('/')\n"
+            "            ok = not unhealthy_ctx\n"
+            "            if is_falsey_health(obj.get('is_healthy')) or is_falsey_health(obj.get('healthy')):\n"
+            "                ok = False\n"
+            "            st = str(obj.get('status', '') or obj.get('state', '')).strip().lower()\n"
+            "            if st in bad_status:\n"
+            "                ok = False\n"
+            "            found[u] = found.get(u, True) and ok\n"
+            "        for k, v in obj.items():\n"
+            "            if k in ('url', 'worker_url', 'endpoint'):\n"
+            "                continue\n"
+            "            walk(v, unhealthy_ctx or bool(bad_key_re.search(str(k))))\n"
+            "parsed_any = False\n"
+            "for b in bodies:\n"
+            "    b = b.strip()\n"
+            "    if not b: continue\n"
+            "    try:\n"
+            "        walk(json.loads(b)); parsed_any = True\n"
+            "    except ValueError:\n"
+            "        pass\n"
+            "if not parsed_any:\n"
+            "    print('missing:' + ' '.join(expected)); sys.exit(1)\n"
+            "miss = [u for u in expected if u not in found]\n"
+            "unhealthy = [u for u in expected if u in found and not found[u]]\n"
+            "if miss or unhealthy:\n"
+            "    parts = []\n"
+            "    if miss: parts.append('missing:' + ','.join(miss))\n"
+            "    if unhealthy: parts.append('unhealthy:' + ','.join(unhealthy))\n"
+            "    print(' '.join(parts)); sys.exit(1)\n"
+            "print('registered')\n"
+            "PY")),
         "error_scan_cmd": rt["error_scan_cmd"],
         "warning_scan_cmd": rt["warning_scan_cmd"],
     }
@@ -2078,9 +3456,28 @@ def build_plan(cfg: Config, out: Path, preflights: dict, diags: dict, cards: dic
                 f"-H 'Content-Type: application/json' -d {q(body)}")
     plan["final_curl_cmd"] = dexec(p1.name, curl_one)
     plan["acceptance_request_count"] = max(1, len(cfg.prefills))
-    check_py = ("import json,sys; d=json.load(sys.stdin); c=d.get('choices') or []; "
-                "assert c, d; m=c[0].get('message') or {}; "
-                "assert m.get('content') or m.get('reasoning_content'), d; print('response_ok')")
+    check_py = (
+        "import json, sys\n"
+        "def _has_text(v):\n"
+        "    return isinstance(v, str) and bool(v.strip())\n"
+        "try:\n"
+        "    d = json.load(sys.stdin)\n"
+        "except Exception as exc:\n"
+        "    print('invalid_json:', exc, file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "if not isinstance(d, dict) or d.get('error'):\n"
+        "    print('response_error:', repr(d)[:300], file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "c = d.get('choices')\n"
+        "if not isinstance(c, list) or not c or not isinstance(c[0], dict):\n"
+        "    print('empty_choices:', repr(d)[:300], file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "m = c[0].get('message')\n"
+        "if not isinstance(m, dict) or not any(_has_text(m.get(k)) for k in ('content', 'reasoning_content')):\n"
+        "    print('empty_or_non_text_message:', repr(m)[:300], file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "print('response_ok')\n"
+    )
     plan["final_curl_validate_cmd"] = dexec(
         p1.name, f"{curl_one} | python -c {q(check_py)}")
     batch = (f"set -eu; n=1; while [ $n -le {plan['acceptance_request_count']} ]; do "
@@ -2227,11 +3624,13 @@ def plan_md(cfg: Config, out: Path, warnings: list, bodies: dict, plan: dict) ->
           + "同时启动所有 prefill 和 decode members；轮询 alive_cmd、rank0 ready_cmd、端口监听和实例 /health，全部实例 /health 200 后再启动 router（router 脚本自身也会等所有 worker /health 200 才启动），router health 200 且 workers_check_cmd 输出 registered 后才验收。",
           "跨节点实例的所有 members 必须同时启动；ready marker 和 health 只查 rank0（rank>0 不打印 ready marker）。",
           "   跨节点实例的每个 member（每个节点的容器/脚本）同时启动；`/health` 只查 rank0。",
-          ("6. 验收：各实例 `/health`；prefill 每个 member 日志 `Mooncake store setup successfully` 行数 = 该 member 卡数；"
-           f"mooncake `Mem Storage` = `{cfg.expected_total}`；"
-           if cfg.mooncake_enabled else
-           "6. 验收：各实例 `/health` 和 PD transfer 正常；Mooncake Store 已关闭，不检查 Store 分配；")
-          + "运行 `final_curl_batch_cmd`（每个 prefill 一次请求），并结合 router 日志确认 round-robin 覆盖每个 prefill。", ""]
+          ("6. 验收：各实例 `/health` 与 rank0 `log_capacity_cmd`（核验实际生效 `context_len` 与单实例 KV Cache `#tokens`）；"
+           + ("prefill 每个 member 日志 `Mooncake store setup successfully` 行数 = 该 member 卡数；"
+              f"mooncake `Mem Storage` = `{cfg.expected_total}`；"
+              if cfg.mooncake_enabled else
+              "Mooncake Store 已关闭，不检查 Store 分配；")
+           + "运行 `final_curl_validate_batch_cmd`（每个 prefill 一次请求）并核对 router 路由覆盖，最后执行 `router.flush_cache_check_cmd`。"),
+          "7. 停服与释卡验收：按 `stop_order` 执行 `stop_cmd` 后，对各节点运行 `nodes[].stop_verify_cmd`（仅核验自有容器/PGID/端口与本任务分配卡号，禁用全局 `kfd=0`）。", ""]
 
     L += param_sections(cfg, bodies, 3)
     return "\n".join(L)
@@ -2293,7 +3692,26 @@ def resolved_members(cfg: Config) -> dict:
     return resolved
 
 
-def params_json(cfg: Config) -> str:
+def _compute_render_id(cfg: Config) -> str:
+    payload = {
+        "prefix": cfg.prefix,
+        "scenario": {
+            "purpose": cfg.scenario_purpose,
+            "min_context_length": cfg.min_context_length,
+            "target_concurrency": cfg.target_concurrency,
+            "target_concurrency_scope": cfg.target_concurrency_scope,
+            "allow_pd_mismatch": list(cfg.allow_pd_mismatch),
+        },
+        "features": dict(cfg.features),
+        "resolved": resolved_members(cfg),
+        "mooncake": {"segment_size": cfg.segment_size, "extra_args": list(cfg.mc_extra)},
+        "router": {"prefill_policy": cfg.prefill_policy, "extra_args": list(cfg.router_extra)},
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def params_json(cfg: Config, *, render_id: str | None = None) -> str:
     """params.json：可改的 env / args / instances / mooncake / router + 只读的 derived（已解析）。"""
     derived = {}
     for i in cfg.instances:
@@ -2302,6 +3720,7 @@ def params_json(cfg: Config) -> str:
                                "args": dict(derived_args(cfg, i, m))}
     data = {
         "_readme": PARAMS_README,
+        "render_id": render_id or _compute_render_id(cfg),
         "features": dict(cfg.features),
         "env": {r: dict(cfg.role_env[r]) for r in ROLES},
         "args": {r: dict(cfg.role_args[r]) for r in ROLES},
@@ -2330,14 +3749,38 @@ def params_md(cfg: Config, bodies: dict) -> str:
 
 # ───────────────────────── 生成 ─────────────────────────
 
-def write_text(path: Path, text: str):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
+def _check_contained(path: Path, base_dir: Path) -> Path:
+    base = base_dir.resolve()
+    parent = path.parent.resolve()
+    if parent != base and base not in parent.parents:
+        raise ValueError(f"refusing path operation outside output directory (parent): {parent} (base={base})")
+    if path.exists() and path.is_symlink():
+        raise ValueError(f"refusing to follow symlink inside output directory: {path}")
+    resolved = path.resolve()
+    if resolved != base and base not in resolved.parents:
+        raise ValueError(f"refusing path operation outside output directory: {resolved} (base={base})")
+    return resolved
+
+
+def write_text(path: Path, text: str, base_dir: Path | None = None):
+    if base_dir is not None:
+        resolved = _check_contained(path, base_dir)
+    else:
+        resolved = path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with open(resolved, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
 
 
+def _safe_unlink(path: Path, base_dir: Path):
+    if not path.exists() and not path.is_symlink():
+        return
+    resolved = _check_contained(path, base_dir)
+    resolved.unlink(missing_ok=True)
+
+
 def generate(cfg: Config, out: Path, warnings: list) -> Path:
-    out = Path(out)
+    out = Path(out).resolve()
     bodies, scripts = {}, {}
     for i in cfg.instances:
         for m in i.members:
@@ -2347,8 +3790,8 @@ def generate(cfg: Config, out: Path, warnings: list) -> Path:
         bodies["mooncake_master"] = launcher_body([], "mooncake_master", mooncake_args(cfg))
         scripts["mooncake_master"] = launcher_script(cfg, "mooncake_master", bodies["mooncake_master"])
     else:
-        # A rerender into an existing output directory must not leave an old launcher.
-        (out / "scripts" / "mooncake_master.sh").unlink(missing_ok=True)
+        # A rerender into an existing output directory must not leave an old launcher (contained unlink).
+        _safe_unlink(out / "scripts" / "mooncake_master.sh", out)
     bodies["router"] = launcher_body([], ROUTER_CMD, router_args(cfg))
     scripts["router"] = launcher_script(cfg, "router", router_gate(cfg) + bodies["router"])
     scripts["stop"] = stop_script(cfg)
@@ -2357,22 +3800,25 @@ def generate(cfg: Config, out: Path, warnings: list) -> Path:
     cards = {n.alias: cards_script(cfg, n) for n in cfg.used_nodes}
 
     for name, text in scripts.items():
-        write_text(out / "scripts" / f"{name}.sh", text)
+        write_text(out / "scripts" / f"{name}.sh", text, out)
     for alias, text in preflights.items():
-        write_text(out / "preflight" / f"{alias}.sh", text)
+        write_text(out / "preflight" / f"{alias}.sh", text, out)
     for alias, text in diags.items():
-        write_text(out / "diag" / f"{alias}.sh", text)
+        write_text(out / "diag" / f"{alias}.sh", text, out)
     for alias, text in cards.items():
-        write_text(out / "cards" / f"{alias}.sh", text)
+        write_text(out / "cards" / f"{alias}.sh", text, out)
     if not cfg.deepep_custom:
-        write_text(out / "deepep-config.json", DEEPEP_DEFAULT.read_text(encoding="utf-8"))
+        write_text(out / "deepep-config.json", DEEPEP_DEFAULT.read_text(encoding="utf-8"), out)
 
-    plan = build_plan(cfg, out, preflights, diags, cards)
-    write_text(out / "plan.json", json.dumps(plan, indent=2, ensure_ascii=False) + "\n")
+    rid = _compute_render_id(cfg)
+    params_text = params_json(cfg, render_id=rid)
+    params_sha = hashlib.sha256(params_text.encode("utf-8")).hexdigest()
+    plan = build_plan(cfg, out, preflights, diags, cards, render_id=rid, params_sha256=params_sha)
+    write_text(out / "plan.json", json.dumps(plan, indent=2, ensure_ascii=False) + "\n", out)
     md = out / "plan.md"
-    write_text(md, plan_md(cfg, out, warnings, bodies, plan))
-    write_text(out / "params.md", params_md(cfg, bodies))
-    write_text(out / "params.json", params_json(cfg))
+    write_text(md, plan_md(cfg, out, warnings, bodies, plan), out)
+    write_text(out / "params.md", params_md(cfg, bodies), out)
+    write_text(out / "params.json", params_text, out)
     return md
 
 

@@ -5,6 +5,7 @@ Default is preview: prints the plan and sends nothing. Add --execute to send req
 Each endpoint x case uses a fresh random prefix (name + timestamp), so it starts cold.
 Ideal cached counts assume the engine reuses whole pages of an exactly repeated prefix."""
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -18,6 +19,14 @@ CASES = ("repeat", "append", "mid", "gen", "session")
 VERDICTS = ("HIT", "PARTIAL", "MISS", "UNKNOWN", "INFO", "ERROR")
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def parse_endpoint(spec):
     name, sep, rest = spec.partition("=")
     parts = rest.split("|")
@@ -27,7 +36,7 @@ def parse_endpoint(spec):
 
 
 def parse_plan_endpoint(spec):
-    """Parse [NAME=]PLAN_JSON[|KEY_ENV] from sglang-pd-deploy plan.json."""
+    """Parse [NAME=]PLAN_OR_RECORD_JSON[|KEY_ENV] from sglang-pd-deploy plan.json or dcu-serve-deploy deploy_record.json."""
     head, pipe, key_env = spec.rpartition("|")
     if not pipe:
         head, key_env = spec, ""
@@ -37,14 +46,37 @@ def parse_plan_endpoint(spec):
     else:
         ep_name, plan_str = "", head.strip()
     if not plan_str:
-        raise argparse.ArgumentTypeError("expected [NAME=]PLAN_JSON[|KEY_ENV]: " + spec)
+        raise argparse.ArgumentTypeError("expected [NAME=]PLAN_OR_RECORD_JSON[|KEY_ENV]: " + spec)
     plan_path = Path(plan_str)
     try:
-        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        plan = json.loads(plan_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
-        raise argparse.ArgumentTypeError(f"cannot read plan.json {plan_path}: {exc}") from exc
+        raise argparse.ArgumentTypeError(f"cannot read {plan_path}: {exc}") from exc
     if not isinstance(plan, dict):
-        raise argparse.ArgumentTypeError(f"invalid plan.json object: {plan_path}")
+        raise argparse.ArgumentTypeError(f"invalid JSON object: {plan_path}")
+
+    # Support lightweight dcu-serve-deploy deploy_record.json directly
+    if plan.get("record_type") == "dcu_serve_deploy":
+        ep_url = plan.get("endpoint_url")
+        model = plan.get("served_model_name")
+        if not isinstance(ep_url, str) or not ep_url.strip() or not isinstance(model, str) or not model.strip():
+            raise argparse.ArgumentTypeError(f"deploy_record.json missing endpoint_url or served_model_name: {plan_path}")
+        base_url = ep_url.rstrip("/")
+        if not base_url.endswith("/v1"):
+            base_url += "/v1"
+        ps = plan.get("page_size")
+        detected_page = ps if (type(ps) is int and ps > 0) else None
+        ep_name = ep_name or str(plan.get("run_id") or plan_path.stem)
+        return dict(
+            name=ep_name,
+            url=base_url,
+            model=model,
+            key_env=key_env.strip(),
+            plan_path=str(plan_path),
+            detected_page=detected_page,
+            detected_page_source="record" if detected_page is not None else None,
+        )
+
     router_url = (plan.get("router") or {}).get("url")
     model = plan.get("served_model_name")
     if not router_url or not model:
@@ -54,15 +86,38 @@ def parse_plan_endpoint(spec):
     sibling_params = plan_path.parent / "params.json"
     if sibling_params.is_file():
         try:
-            params = json.loads(sibling_params.read_text(encoding="utf-8"))
-            pages = {
-                m.get("args", {}).get("page-size")
-                for m in (params.get("resolved") or {}).values()
-                if isinstance(m, dict) and isinstance(m.get("args"), dict) and "page-size" in m["args"]
-            }
-            int_pages = {p for p in pages if type(p) is int and p > 0}
-            if len(int_pages) == 1 and len(pages) == 1:
-                detected_page = next(iter(int_pages))
+            params = json.loads(sibling_params.read_text(encoding="utf-8-sig"))
+            stale = False
+            exp_sha = plan.get("params_sha256")
+            if isinstance(exp_sha, str) and exp_sha.strip():
+                if _sha256_file(sibling_params).lower() != exp_sha.strip().lower():
+                    print(f"WARN: ignoring sibling {sibling_params} (params_sha256 mismatch with {plan_path})", file=sys.stderr)
+                    stale = True
+            plan_rid = plan.get("render_id")
+            if not stale and plan_rid is not None and params.get("render_id") != plan_rid:
+                print(f"WARN: ignoring sibling {sibling_params} (render_id mismatch with {plan_path})", file=sys.stderr)
+                stale = True
+            if not stale:
+                resolved = params.get("resolved")
+                if isinstance(resolved, dict) and resolved:
+                    member_pages = []
+                    for mname, mval in sorted(resolved.items()):
+                        if isinstance(mval, dict) and isinstance(mval.get("args"), dict) and "page-size" in mval["args"]:
+                            member_pages.append((mname, mval["args"]["page-size"]))
+                        else:
+                            member_pages.append((mname, None))
+                    valid_ints = [p for _, p in member_pages if type(p) is int and p > 0]
+                    if len(valid_ints) == len(member_pages) and len(set(valid_ints)) == 1:
+                        detected_page = valid_ints[0]
+                    elif any(p is not None for _, p in member_pages):
+                        detail = ", ".join(
+                            f"{mn}={'missing' if pv is None else repr(pv)}" for mn, pv in member_pages
+                        )
+                        print(
+                            f"WARN: ignoring incomplete/ambiguous/invalid page-size in {sibling_params} ({detail}); "
+                            "all members must declare the same positive integer page-size",
+                            file=sys.stderr,
+                        )
         except (OSError, ValueError):
             pass
     return dict(
@@ -72,6 +127,7 @@ def parse_plan_endpoint(spec):
         key_env=key_env.strip(),
         plan_path=str(plan_path),
         detected_page=detected_page,
+        detected_page_source="plan_params" if detected_page is not None else None,
     )
 
 
@@ -79,16 +135,22 @@ def floor_page(n, page):
     return None if n is None else n // page * page
 
 
-def verdict(error, cached, ideal, page):
+def verdict(error, cached, ideal, page, *, case=None):
     if error:
         return "ERROR"
     if cached is None:
         return "UNKNOWN"
-    if not ideal:
+    if type(cached) is not int or cached < 0:
+        return "ERROR"
+    if ideal is None or ideal <= 0:
         return "INFO"
-    if cached >= ideal - page:
+    if cached == 0:
+        return "MISS"
+    if case == "repeat" or ideal <= page:
+        return "HIT" if cached >= ideal else "PARTIAL"
+    if cached >= ideal - page and (cached / ideal) >= 0.85:
         return "HIT"
-    return "PARTIAL" if cached > 0 else "MISS"
+    return "PARTIAL"
 
 
 def to_text(messages):
@@ -114,7 +176,14 @@ def http_call(ep, api, content, max_tokens, args):
     try:
         with urllib.request.urlopen(req, timeout=args.timeout) as resp:
             o = json.loads(resp.read().decode("utf-8", "replace"))
-        choice = (o.get("choices") or [{}])[0]
+        if not isinstance(o, dict):
+            return None, "", "API error: non-object JSON response", time.time() - t0
+        if o.get("error"):
+            return None, "", ("API error: " + json.dumps(o["error"], ensure_ascii=False))[:200], time.time() - t0
+        choices = o.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return None, "", "API error: missing choices in HTTP 200 response", time.time() - t0
+        choice = choices[0]
         text = choice.get("text") if api == "completions" else (choice.get("message") or {}).get("content")
         return o.get("usage"), text or "", None, time.time() - t0
     except urllib.error.HTTPError as exc:
@@ -136,7 +205,7 @@ class Runner:
     def words(self, n):
         return " ".join(str(self.rng.randrange(10**5, 10**6)) for _ in range(n))
 
-    def send(self, step, content, ideal=None, approx=False, max_tokens=1):
+    def send(self, step, content, ideal=None, approx=False, max_tokens=1, note=None):
         text = content if isinstance(content, str) else to_text(content)
         self.prompt_words += len(text.split())
         if not self.execute:
@@ -146,10 +215,33 @@ class Runner:
         usage = usage if isinstance(usage, dict) else {}
         details = usage.get("prompt_tokens_details")
         cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        pt = usage.get("prompt_tokens")
+        ct = usage.get("completion_tokens")
+        if not err:
+            for k, val in (("prompt_tokens", pt), ("cached_tokens", cached), ("completion_tokens", ct)):
+                if val is not None and (type(val) is not int or val < 0):
+                    err = f"invalid usage.{k}: {val!r}"
+                    break
+        # Check cross-field invariant independently so an earlier error (e.g. invalid completion_tokens) never leaves cached > prompt intact
+        if type(pt) is int and pt >= 0 and type(cached) is int and cached >= 0 and cached > pt:
+            rel_err = f"invalid usage: cached_tokens ({cached}) > prompt_tokens ({pt})"
+            err = f"{err}; {rel_err}" if err else rel_err
+            cached = None
+        if err:
+            # Never pass non-integer/negative counts into downstream floor_page() or arithmetic
+            if type(pt) is not int or pt < 0:
+                pt = None
+            if type(cached) is not int or cached < 0:
+                cached = None
+            if type(ct) is not int or ct < 0:
+                ct = None
         row = dict(endpoint=self.ep["name"], api=self.args.api, case=self.case, step=step,
-                   prompt_tokens=usage.get("prompt_tokens"), cached_tokens=cached,
-                   completion_tokens=usage.get("completion_tokens"), ideal_cached=ideal, ideal_approx=approx,
-                   verdict=verdict(err, cached, ideal, self.args.page), latency_s=round(latency, 3), error=err)
+                   prompt_tokens=pt, cached_tokens=cached,
+                   completion_tokens=ct, ideal_cached=ideal, ideal_approx=approx,
+                   verdict=verdict(err, cached, ideal, self.args.page, case=self.case),
+                   latency_s=round(latency, 3), error=err)
+        if note:
+            row["note"] = note
         emit(row, self.args)
         self.rows.append(row)
         return dict(row, text=gen)
@@ -157,11 +249,12 @@ class Runner:
     def summary(self):
         counts = {v: sum(r["verdict"] == v for r in self.rows) for v in VERDICTS}
         out = dict(summary=True, endpoint=self.ep["name"], api=self.args.api, case=self.case,
-                   requests=len(self.rows), counts=counts)
+                   requests=len(self.rows), error_requests=counts["ERROR"], counts=counts)
         if self.case == "repeat":
             out["first_hit_at"] = next((r["step"] for r in self.rows if r["verdict"] == "HIT"), None)
         if self.case == "session":
-            known = [r for r in self.rows if r["ideal_cached"] and r["cached_tokens"] is not None]
+            known = [r for r in self.rows
+                     if r["verdict"] != "ERROR" and r["ideal_cached"] and r["cached_tokens"] is not None]
             out["sum_cached"] = sum(r["cached_tokens"] for r in known)
             out["sum_ideal"] = sum(r["ideal_cached"] for r in known)
             out["cached_over_ideal"] = round(out["sum_cached"] / out["sum_ideal"], 4) if out["sum_ideal"] else None
@@ -177,26 +270,34 @@ def run_case(r):
         for turn in range(1, a.turns + 1):
             msgs.append(dict(role="user", content=r.words(400)))
             res = r.send(turn, list(msgs), ideal=floor_page(prev, page) if turn > 1 else None)
-            prev = res["prompt_tokens"]
+            if res["prompt_tokens"] is not None:
+                prev = res["prompt_tokens"]
             msgs.append(dict(role="assistant", content=r.words(200)))
         return
     x = (r.tag + " " + r.words(a.prefix_words)).split()
     text = " ".join(x)
     if r.case == "gen":
         first = r.send(1, text, max_tokens=a.gen_tokens)
-        total = None if first["prompt_tokens"] is None or first["completion_tokens"] is None \
-            else first["prompt_tokens"] + first["completion_tokens"]
         new = r.words(n_new)
+        note = None
+        if a.api == "chat" and not first["text"].strip() and (first["completion_tokens"] or 0) > 0:
+            total = None
+            note = "empty_content_likely_reasoning_only; use --api completions to probe generated token reuse"
+        else:
+            total = None if first["prompt_tokens"] is None or first["completion_tokens"] is None \
+                else first["prompt_tokens"] + first["completion_tokens"]
         nxt = text + first["text"] + " " + new if a.api == "completions" else \
             [dict(role="user", content=text), dict(role="assistant", content=first["text"]),
              dict(role="user", content=new)]
-        r.send(2, nxt, ideal=floor_page(total, page))
+        r.send(2, nxt, ideal=floor_page(total, page), note=note)
         return
     first = r.send(1, text)
     px = first["prompt_tokens"]
     if r.case == "repeat":
         for step in range(2, a.repeats + 1):
-            r.send(step, text, ideal=floor_page(px, page))
+            res = r.send(step, text, ideal=floor_page(px, page))
+            if px is None and res["prompt_tokens"] is not None:
+                px = res["prompt_tokens"]
     elif r.case == "append":
         r.send(2, text + " " + r.words(n_new), ideal=floor_page(px, page))
     elif r.case == "mid":
@@ -218,8 +319,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--endpoint", action="append", default=[], type=parse_endpoint,
                         help="NAME=URL|MODEL[|KEY_ENV]; URL is the /v1 root; KEY_ENV names an env var")
-    parser.add_argument("--from-plan", action="append", default=[], type=parse_plan_endpoint,
-                        help="[NAME=]PLAN_JSON[|KEY_ENV]; read router.url, served_model_name (and sibling params.json page-size) from sglang-pd-deploy plan.json")
+    parser.add_argument("--from-plan", "--from-record", dest="from_plan", action="append", default=[], type=parse_plan_endpoint,
+                        help="[NAME=]PLAN_OR_RECORD_JSON[|KEY_ENV]; read sglang-pd-deploy plan.json or dcu-serve-deploy deploy_record.json")
     parser.add_argument("--api", choices=("chat", "completions"), default="chat")
     parser.add_argument("--cases", default=",".join(CASES))
     parser.add_argument("--prefix-words", type=int, default=1500)
@@ -236,9 +337,25 @@ def main(argv=None):
     endpoints = list(args.endpoint) + list(args.from_plan)
     if not endpoints:
         parser.error("at least one --endpoint or --from-plan is required")
-    if args.page is None:
-        detected = {ep.get("detected_page") for ep in args.from_plan if ep.get("detected_page")}
-        args.page = next(iter(detected)) if len(detected) == 1 and not args.endpoint else 256
+    if args.page is not None:
+        page_source = "explicit"
+    else:
+        all_detected = [ep.get("detected_page") for ep in endpoints]
+        non_null = {p for p in all_detected if p is not None}
+        if all(p is not None for p in all_detected) and len(non_null) == 1:
+            args.page = next(iter(non_null))
+            sources = sorted({ep.get("detected_page_source") or "auto" for ep in endpoints})
+            page_source = sources[0] if len(sources) == 1 else "auto:" + ",".join(sources)
+        else:
+            args.page = 256
+            page_source = "default_fallback"
+            per_ep = ", ".join(f"{ep['name']}={ep.get('detected_page')}" for ep in endpoints)
+            reason = "mixed/missing" if non_null else "undetected"
+            print(
+                f"WARN: falling back to --page 256 ({reason} page-size across endpoints: {per_ep}); pass --page explicitly",
+                file=sys.stderr,
+            )
+    args.page_source = page_source
     args.endpoint = endpoints
     cases = [c.strip() for c in args.cases.split(",") if c.strip()]
     bad = [c for c in cases if c not in CASES]
@@ -255,7 +372,8 @@ def main(argv=None):
                 run_case(r)
                 total += len(r.rows)
                 print(json.dumps(dict(plan=True, endpoint=ep["name"], url=ep["url"], model=ep["model"],
-                                      api=args.api, page=args.page, case=case, requests=len(r.rows),
+                                      api=args.api, page=args.page, page_source=args.page_source,
+                                      case=case, requests=len(r.rows),
                                       prompt_words_est=r.prompt_words, key_env=ep["key_env"] or None,
                                       key_set=bool(ep["key_env"] and os.environ.get(ep["key_env"]))),
                                  ensure_ascii=False))

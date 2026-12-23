@@ -15,6 +15,105 @@ from urllib.parse import urlsplit
 from prepare_images import load_ids, selection_hash
 
 
+SENSITIVE_AK_KEY_RE = re.compile(
+    r"^(?:token|auth|pwd|cred|secret|key)$"
+    r"|(?:^|[_.-])(?:api_?key|access_?key|secret_?key|private_?key|client_?secret|authorization|password|passwd|secret|credential|cookie|bearer|session_?id"
+    r"|(?:access|auth|refresh|bearer|id|session|oauth|api|secret|security|csrf|xsrf|client|user|service)[_-]?token|token[_-]?(?:secret|key|auth|value))(?:$|[_.-])",
+    re.I,
+)
+SENSITIVE_AK_VAL_RE = re.compile(
+    r"(?:bearer\s+\S+|(?<![A-Za-z0-9_])(?:[A-Z0-9_-]*?(?:api[_-]?key|client[_-]?secret|password|passwd|secret|authorization)|(?:access|auth|refresh|bearer|id|session|oauth|api|secret|security)[_-]?token|token)\s*[:=]\s*['\"]?\S+|https?://[^/\s:@]+:[^/\s@]+@|sk-[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{20,})",
+    re.I,
+)
+QUOTED_SENSITIVE_KV_RE = re.compile(
+    r"""['"]([^'"]+)['"]\s*[:=]\s*(?:['"]([^'"]*)['"]|([^,\s}\]]+))"""
+)
+SAFE_PREVIEW_SCALAR_KEYS = frozenset({
+    "max_tokens", "max_output_tokens", "token_limit", "temperature", "top_p", "top_k",
+    "seed", "timeout", "max_retries", "reasoning_effort", "author", "pwd_dir",
+})
+SAFE_PREVIEW_SCALAR_VAL_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
+
+
+def _norm_key(key: str) -> str:
+    s = key.strip()
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+    return s.lower()
+
+
+def _is_sensitive_key(key: str) -> bool:
+    nk = _norm_key(key)
+    return bool(nk and SENSITIVE_AK_KEY_RE.search(nk))
+
+
+def _contains_sensitive_json(obj) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and _is_sensitive_key(k):
+                return True
+            if _contains_sensitive_json(v):
+                return True
+        return False
+    if isinstance(obj, list):
+        return any(_contains_sensitive_json(el) for el in obj)
+    if isinstance(obj, str):
+        s = obj.strip()
+        if SENSITIVE_AK_VAL_RE.search(s):
+            return True
+        for m in QUOTED_SENSITIVE_KV_RE.finditer(s):
+            if _is_sensitive_key(m.group(1)):
+                return True
+        if s.startswith(("{", "[")):
+            try:
+                nested = json.loads(s)
+            except ValueError:
+                return False
+            if isinstance(nested, (dict, list)):
+                return _contains_sensitive_json(nested)
+    return False
+
+
+def _ak_is_sensitive(key: str, value: str) -> bool:
+    if _is_sensitive_key(key):
+        return True
+    s = value.strip()
+    if SENSITIVE_AK_VAL_RE.search(s):
+        return True
+    for m in QUOTED_SENSITIVE_KV_RE.finditer(s):
+        if _is_sensitive_key(m.group(1)):
+            return True
+    if s.startswith(("{", "[")):
+        try:
+            parsed = json.loads(s)
+        except ValueError:
+            parsed = None
+        if parsed is not None and _contains_sensitive_json(parsed):
+            return True
+    return False
+
+
+def _sanitize_preview_argv(command: list[str]) -> list[str]:
+    """Redact all --ak values by default in preview, independent of sensitive-key detection,
+    exposing only explicitly allowlisted plain scalar keys."""
+    preview = list(command)
+    i = 0
+    while i < len(preview):
+        if preview[i] == "--ak" and i + 1 < len(preview):
+            k, sep, v = preview[i + 1].partition("=")
+            if not sep:
+                preview[i + 1] = "<REDACTED>"
+            else:
+                ks = k.strip()
+                if ks.lower() in SAFE_PREVIEW_SCALAR_KEYS and SAFE_PREVIEW_SCALAR_VAL_RE.fullmatch(v) and "://" not in v:
+                    preview[i + 1] = f"{ks}={v}"
+                else:
+                    preview[i + 1] = f"{ks}=<REDACTED>"
+            i += 2
+            continue
+        i += 1
+    return preview
+
+
 def build_command(args: argparse.Namespace) -> tuple[list[str], dict]:
     repo = args.repo.resolve(strict=True)
     tasks = repo / "v2" / "tasks"
@@ -47,7 +146,9 @@ def build_command(args: argparse.Namespace) -> tuple[list[str], dict]:
         key, sep, value = item.partition("=")
         if not sep or not key or not value:
             raise ValueError("--ak must be key=value")
-        if re.search(r"api[_-]?key|authorization|password|secret|access[_-]?token|auth[_-]?token", key, re.I):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", key):
+            raise ValueError("--ak key must be a clean identifier without whitespace")
+        if _ak_is_sensitive(key, value):
             raise ValueError("Pass credentials via the selected integration's environment, not --ak")
         command += ["--ak", item]
     if args.mounts_json:
@@ -62,9 +163,10 @@ def build_command(args: argparse.Namespace) -> tuple[list[str], dict]:
                 raise ValueError("Helper supports read-only bind mounts with source and target")
         command += ["--mounts", json.dumps(mounts, separators=(",", ":"))]
     command += ["-o", str(output), "--job-name", args.job]
+    preview_argv = _sanitize_preview_argv(command)
     summary = {"task_count": len(ids), "selection_sha256": selection_hash(ids),
                "job_directory": str(output / args.job), "cwd": str(repo),
-               "argv": command, "execute": args.execute}
+               "argv": preview_argv, "execute": args.execute}
     return command, summary
 
 
@@ -88,7 +190,7 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--ids", type=Path, required=True)
     parser.add_argument("--job", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", "--out", dest="output", type=Path, required=True)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--model")
     parser.add_argument("--environment", default="docker")
@@ -103,7 +205,7 @@ def main() -> int:
     try:
         command, summary = build_command(args)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
-        print("Shell display (POSIX quoting):", shlex.join(command))
+        print("Shell display (POSIX quoting):", shlex.join(summary["argv"]))
         if not args.execute:
             return 0
         env = dict(os.environ)
@@ -114,7 +216,7 @@ def main() -> int:
         return subprocess.run(command, cwd=args.repo.resolve(), env=env).returncode
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        return 2
 
 
 if __name__ == "__main__":

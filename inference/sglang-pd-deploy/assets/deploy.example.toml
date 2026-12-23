@@ -31,6 +31,15 @@
 [deploy]
 prefix = "dsv4flash"   # [必填] 容器/实例名前缀：<prefix>_prefill_<n>、<prefix>_decode_<n>
 
+# ───────────────────────── 目标场景门槛（防静默降配） ─────────────────────────
+# purpose = "target"（正式性能/评测，渲染与运行期日志强校验 context-length >= min_context_length 且 P/D 一致）
+#        或 "smoke"（仅拉起/排障冒烟，允许降配但产物与报告必须标为 SMOKE ONLY，禁用于正式结论）
+# 可选：target_concurrency = 256、target_concurrency_scope = "per_role" | "per_instance"、
+#      allow_pd_mismatch = ["context-length"]
+[scenario]
+purpose            = "target"
+min_context_length = 262144
+
 # ───────────────────────── 功能开关 ─────────────────────────
 # 默认均开启。用户要求关闭时优先改这里，或在 --params JSON 的 features 段改：
 #   hicache = false：自动移除 enable-hierarchical-cache、hicache-*（7 项 HiCache 参数）；

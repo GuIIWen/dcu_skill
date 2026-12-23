@@ -1,6 +1,8 @@
 ---
 name: swe-bench-run
-description: 准备、运行和验收 SWE-bench 测试，提供 Pro V2 / Harbor 的环境准备、镜像站映射与批量下载、Claude Code / mini-swe-agent / Codex 及原生 API / LiteLLM 组合流程。用于冒烟、分组对照、重复测试和结果排障；不负责部署推理集群或初始化机器。
+description: 准备、运行和验收 SWE-bench Pro V2 / Harbor 评测（镜像站映射与批量拉取、Claude Code / mini-swe-agent / Codex 及原生 API / LiteLLM 网关、冒烟与分组对照）。不负责部署推理集群或初始化机器。
+metadata:
+  version: "0.2.0"
 ---
 
 # SWE-bench 测试
@@ -20,7 +22,7 @@ description: 准备、运行和验收 SWE-bench 测试，提供 Pro V2 / Harbor 
 
 1. **准备环境。** 新环境读 [Harbor 准备](references/harbor-setup.md)，固定 checkout 与依赖，保存版本和本地修改。
 2. **准备镜像。** 用 `scripts/prepare_images.py` 生成官方镜像清单，再用 `scripts/pull_images.py` 预览或执行下载。镜像站、代理和离线导入见 [镜像与网络](references/images-and-proxy.md)。
-3. **验证模型路径。** 按 [Agent 与网关](references/agents-and-gateways.md) 检查宿主机、任务沙箱和安装路径，验证实际 streaming、thinking、工具往返、usage 和有效 effort；`/v1/models` 不能替代这些检查。
+3. **验证模型路径。** 按 [Agent 与网关](references/agents-and-gateways.md) 检查宿主机、任务沙箱和安装路径，验证实际 streaming、thinking、工具往返、usage、有效 effort 及**服务端实际生效的 `context_length` 足以覆盖多轮 agent 轨迹上限**；`/v1/models` 不能替代这些检查。
 4. **跑小样本。** oracle/nop 基线后，跑 1–2 个代表性 agent trial；确认后端请求、patch、verifier 和退出行为。异构镜像逐类检查 agent CLI。
 5. **运行矩阵并验收。** 用 `scripts/run_subset.py` 构造精确题集，默认预览，加 `--execute` 执行。按 [运行与证据](references/run-and-evidence.md) 保存各组条件，对账题数、有效评分、错误和 usage；locked 主报干净镜像复评分。
 

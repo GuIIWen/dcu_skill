@@ -1,6 +1,8 @@
 ---
 name: node-setup
-description: 通过用户提供的连接方式（SSH/跳板机/Ansible/Kubernetes exec/remote-linux MCP/人工执行等）给全新的 GPU/DCU 节点做初始化：勘察磁盘/docker/驱动现状、格式化挂载新盘（如 /data0 /data1）、安装 docker 并改 data-root、安装海光 DCU 驱动。当用户要初始化新节点、挂盘、装 docker、装 DCU 驱动或检查节点是否就绪时使用。每一步先勘察再动手，破坏性操作先让用户确认。
+description: 初始化全新 Ubuntu + DCU/GPU 节点：只读勘察磁盘/Docker/驱动/memlock 与设备权限、格式化挂载数据盘、安装 Docker 改 data-root 关 containerd-snapshotter、安装海光 DCU 驱动。通过用户提供的任意连接方式执行，破坏性操作前须确认。
+metadata:
+  version: "0.2.0"
 ---
 
 # 节点初始化 (node-setup)
@@ -25,14 +27,15 @@ description: 通过用户提供的连接方式（SSH/跳板机/Ansible/Kubernete
 ## 流程
 
 1. 勘察：在节点上执行 `scripts/survey.sh`（如 `ssh <host> 'cd / && bash -s' < scripts/survey.sh`）。看输出里的：
-   - `BLANK_DISK=` 可格式化的空白盘；`USED_DISK=` 有数据迹象的盘，只报告，不碰。
+   - `BLANK_DISK=` 可格式化的空白盘；`USED_DISK=` 有数据迹象的盘，`UNKNOWN_DISK=` 探测失败或不确定的盘，后两者均只报告，绝不格式化。
    - `SUDO=`：不是 `nopasswd` 就停下来问用户。
    - `DOCKER_*`、`DAEMON_JSON`：已装的 docker 版本、data-root、已有容器数。
    - `NET_DOCKER_COM`：`unreachable` 时 docker 安装可能失败，提前告知用户。该探测只试一次，部分网络到 `download.docker.com` 存在间歇波动，仅作提示；安装脚本自带重试，必要时可通过 `DOCKER_INSTALL_URL` 指定安装脚本地址。
    - `HCU_PCI_COUNT`、`HYSMI_CARDS`、`HYCU_MODULE`：驱动是否已装并在线。
+   - `ROOT_AVAIL`、`ULIMIT_MEMLOCK`、`DEV_KFD`、`DEV_DRI`：系统盘余量、锁页内存配额及 `/dev/kfd`、`/dev/dri` 设备节点权限（用于提前暴露后续运行时启动 OOM 或设备不可见隐患）。
 2. 挂盘（有 `BLANK_DISK` 且用户确认时）：
-   `PAIRS="nvme0n1:/data0 nvme1n1:/data1" bash scripts/setup_mount.sh`
-   `PAIRS` 由 survey 的空白盘和用户意图决定，没有默认值。脚本拒绝碰有任何签名、分区或挂载的盘，备份 fstab，用 UUID + `nofail`，目录权限 777。
+   `PAIRS="nvme0n1:/data0 nvme1n1:/data1" bash scripts/setup_mount.sh`（可先加 `--check-only` 只跑安全前置校验）
+   `PAIRS` 由 survey 的空白盘和用户意图决定，没有默认值。脚本拒绝碰有任何签名、分区、挂载、holders、系统盘、非法或等价系统挂载点（含 `.`/`..` 段及 `/home` 等）、已有非空挂载目录或探测失败的盘；幂等跳过会逐字段核对分区真实 `blkid` UUID 与 `fstab` 记录（冲突即中止）；备份 fstab，用 UUID + `nofail`，目录权限 777。
 3. 装 docker：
    `DATA_ROOT=/data0/docker bash scripts/install_docker.sh`
    `DATA_ROOT` 必须是已挂载数据盘上的路径，先和用户确认。需要配置内网仓库时显式传 `REGISTRY="<仓库主机>:<端口>"`（多个以空格分隔）；省略或传 `REGISTRY=""` 时不新增仓库（已有配置仍保留）。`daemon.json` 是合并写入（保留已有的其他键，改前备份为 `daemon.json.bak.<时间>`），并固定加 `"features": {"containerd-snapshotter": false}`：Docker 29 默认启用 containerd 镜像存储，此时 `data-root` 管不到镜像层，镜像会写入系统盘的 `/var/lib/containerd`，大镜像会迅速撑满系统盘。已装且版本 ≥24 时只更新 `daemon.json` 并重启 docker，节点上有运行中的容器时要先提醒用户重启 docker 的影响。

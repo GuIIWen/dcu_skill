@@ -83,7 +83,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tasks-root", type=Path, required=True)
     parser.add_argument("--ids", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", "--out", dest="output", type=Path, required=True)
     parser.add_argument("--images-out", type=Path)
     parser.add_argument("--inspect", action="store_true")
     parser.add_argument("--expected-arch", default="amd64")
@@ -119,10 +119,10 @@ def main() -> int:
         bad = sum(value["status"] != "present" for value in local.values())
         print(json.dumps({"task_count": len(ids), "unique_images": len(unique_images),
                           "manifest": str(args.output), "local_image_problems": bad}))
-        return 2 if bad else 0
+        return 1 if bad else 0
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        return 2
 
 
 if __name__ == "__main__":

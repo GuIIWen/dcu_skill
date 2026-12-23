@@ -126,7 +126,7 @@ class ImagePullTests(unittest.TestCase):
                         "ghcr.io=mirror.invalid:99999", "docker.io=mirror.invalid"):
             with self.subTest(mapping=mapping):
                 code, _ = self.run_cli("--registry-map", mapping, "--execute")
-                self.assertEqual(code, 1)
+                self.assertEqual(code, 2)
         self.assertEqual(self.docker.calls, [])
 
     def test_digest_canonical_supported_but_mirror_rewrite_rejected(self):
@@ -135,7 +135,7 @@ class ImagePullTests(unittest.TestCase):
         code, report = self.run_cli()
         self.assertEqual((code, report["images"][0]["pull_image"]), (0, image))
         code, _ = self.run_cli("--registry-map", "ghcr.io=mirror.invalid", "--execute")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertEqual(self.docker.calls, [])
 
     def test_existing_correct_platform_skips_pull(self):
@@ -193,7 +193,7 @@ class ImagePullTests(unittest.TestCase):
         self.write_manifest(good, bad)
         self.docker.failures[bad] = 5
         code, first = self.run_cli("--retries", "1", "--execute")
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 1)
         self.assertEqual(first["summary"], {"success": 1, "skipped": 0, "failed": 1})
         self.assertEqual(self.docker.pulls().count(bad), 2)
         self.docker.failures[bad] = 0
@@ -209,7 +209,7 @@ class ImagePullTests(unittest.TestCase):
         self.write_manifest(image)
         self.docker.failures[image] = 99
         code, report = self.run_cli("--retries", "0", "--timeout", "1", "--execute")
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 1)
         self.assertEqual(len(self.docker.pulls()), 1)
         self.assertIn("timed out", report["images"][0]["error"])
 
@@ -244,7 +244,7 @@ class ImagePullTests(unittest.TestCase):
         self.write_manifest("ghcr.io/team/image:one")
         self.docker.daemon_error = True
         code, report = self.run_cli("--execute")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("daemon", report["error"])
         self.assertEqual(self.docker.pulls(), [])
 
@@ -252,9 +252,113 @@ class ImagePullTests(unittest.TestCase):
         self.write_manifest("ghcr.io/team/image:one")
         self.docker.inspect_error = "permission denied connecting to socket"
         code, report = self.run_cli("--execute")
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 1)
         self.assertEqual(self.docker.pulls(), [])
         self.assertIn("permission denied", report["images"][0]["error"])
+
+    def test_inspect_timeout_or_other_image_missing_never_treated_as_absent(self):
+        image = "ghcr.io/team/image:one"
+        for rc, err in (
+            (124, f"Error: No such image: {image}"),
+            (1, "Error: No such image: ghcr.io/team/other:two"),
+            (1, f"Error: No such image: {image}\npermission denied"),
+        ):
+            with self.subTest(rc=rc, err=err):
+                def bad_runner(argv, **kwargs):
+                    if argv[1:3] == ["image", "inspect"]:
+                        return subprocess.CompletedProcess(argv, rc, "", err)
+                    return self.docker(argv, **kwargs)
+                d = pull.Docker("docker", None, runner=bad_runner)
+                with self.assertRaises(pull.DockerError):
+                    d.inspect(image)
+
+    def test_run_subset_rejects_secret_ak_flags(self):
+        import run_subset
+        tasks = self.root / "v2" / "tasks" / "task_a"
+        tasks.mkdir(parents=True)
+        (tasks / "task.toml").write_text('[environment]\ndocker_image="ghcr.io/team/image:one"\n', encoding="utf-8")
+        ids = self.root / "ids.txt"
+        ids.write_text("task_a\n", encoding="utf-8")
+        out_dir = self.root / "jobs"
+        for bad_ak in (
+            "token=FAKE",
+            "api_key=abc",
+            "apiKey=DEMO_VALUE",
+            "auth=my_secret_value",
+            "my_secret=123",
+            "header=Bearer xyz",
+            'extra_headers={"Authorization":"Bearer REAL_SECRET_123"}',  # leak-scan-ignore
+            'model_kwargs={"api_key":"DEMO_VALUE"}',
+            'model_kwargs={"nested":[{"headers":{"x_api_key":"DEMO_VALUE"}}]}',
+            'model_kwargs={"items":[{"accessToken":"DEMO_VALUE"}]}',
+            'opts={"clientSecret":"DEMO_VALUE"}',
+            'opts={"headers":{"X-Amz-Security-Token":"DEMO_VALUE"}}',
+            'opts={"api_key ":"DEMO_VALUE"}',
+            "api_key =DEMO_VALUE",
+            "env=OPENAI_API_KEY=real-secret-value",
+            "url=https://user:REALPASS@example.com/v1",
+            "foo=x,token=REAL_SECRET",
+        ):
+            ns = type("Args", (), dict(
+                repo=self.root, ids=ids, job="job1", output=out_dir, agent="codex", model="m1",
+                environment="docker", concurrency=1, base_url=None, allow_agent_host=[],
+                ak=[bad_ak], mounts_json=None, harbor_bin="harbor", execute=False,
+            ))()
+            with self.assertRaises(ValueError, msg=f"must reject --ak {bad_ak}"):
+                run_subset.build_command(ns)
+
+        # CLI preview MUST exit 2 on sensitive inputs AND default-redact unknown non-allowlisted --ak values
+        scripts = Path(pull.__file__).parent
+        for bad_cli_ak in (
+            'model_kwargs={"api_key":"DEMO_VALUE"}',
+            'opts={"clientSecret":"DEMO_VALUE"}',
+            'opts={"headers":{"X-Amz-Security-Token":"DEMO_VALUE"}}',
+            'opts={"api_key ":"DEMO_VALUE"}',
+            "api_key =DEMO_VALUE",
+        ):
+            res_cli = subprocess.run(
+                [
+                    sys.executable, "-B", str(scripts / "run_subset.py"),
+                    "--repo", str(self.root), "--ids", str(ids), "--job", "job_sec",
+                    "--output", str(out_dir), "--agent", "codex", "--model", "m1",
+                    "--ak", bad_cli_ak,
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_cli.returncode, 2, f"{bad_cli_ak}: {res_cli.stdout}{res_cli.stderr}")
+            self.assertNotIn("DEMO_VALUE", res_cli.stdout)
+            self.assertNotIn("DEMO_VALUE", res_cli.stderr)
+
+        # Even for an unknown non-allowlisted parameter, preview MUST redact its value independently of detector
+        res_unk = subprocess.run(
+            [
+                sys.executable, "-B", str(scripts / "run_subset.py"),
+                "--repo", str(self.root), "--ids", str(ids), "--job", "job_unk",
+                "--output", str(out_dir), "--agent", "codex", "--model", "m1",
+                "--ak", "vendor_custom_opt=OPAQUE_UNKNOWN_VAL",
+                "--ak", "max_tokens=4096",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res_unk.returncode, 0, res_unk.stdout + res_unk.stderr)
+        self.assertNotIn("OPAQUE_UNKNOWN_VAL", res_unk.stdout)
+        self.assertNotIn("OPAQUE_UNKNOWN_VAL", res_unk.stderr)
+        self.assertIn("vendor_custom_opt=<REDACTED>", res_unk.stdout)
+        self.assertIn("max_tokens=4096", res_unk.stdout)
+
+        # Legitimate inference/eval parameters (including structured JSON without secret keys) MUST be allowed
+        for ok_ak in (
+            "max_tokens=4096", "max_output_tokens=8192", "token_limit=100000",
+            "author=eval-bot", "pwd_dir=/work",
+            'model_kwargs={"max_tokens":4096,"temperature":0.0}',
+        ):
+            ns_ok = type("Args", (), dict(
+                repo=self.root, ids=ids, job="job1", output=out_dir, agent="codex", model="m1",
+                environment="docker", concurrency=1, base_url=None, allow_agent_host=[],
+                ak=[ok_ak], mounts_json=None, harbor_bin="harbor", execute=False,
+            ))()
+            cmd, _ = run_subset.build_command(ns_ok)
+            self.assertIn(ok_ak, cmd)
 
     def test_wrong_download_platform_does_not_retag(self):
         canonical = "ghcr.io/team/image:one"
@@ -262,7 +366,7 @@ class ImagePullTests(unittest.TestCase):
         self.write_manifest(canonical)
         self.docker.arches[mirror] = "arm64"
         code, report = self.run_cli("--registry-map", "ghcr.io=mirror.invalid", "--execute")
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 1)
         self.assertNotIn(canonical, self.docker.images)
         self.assertEqual(report["summary"]["failed"], 1)
 
@@ -270,7 +374,7 @@ class ImagePullTests(unittest.TestCase):
         self.write_manifest("ghcr.io/team/image:one")
         self.docker.corrupt_tag = True
         code, report = self.run_cli("--registry-map", "ghcr.io=mirror.invalid", "--execute")
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 1)
         self.assertIn("platform/ID", report["images"][0]["error"])
 
     def test_concurrency_limit_is_applied(self):
@@ -285,7 +389,7 @@ class ImagePullTests(unittest.TestCase):
         self.write_manifest("ghcr.io/team/image:one")
         original = self.manifest.read_bytes()
         code, _ = self.run_cli("--output", str(self.manifest))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertEqual(original, self.manifest.read_bytes())
 
     def test_invalid_inputs_and_collisions_fail_before_docker(self):
@@ -300,7 +404,7 @@ class ImagePullTests(unittest.TestCase):
         for manifest, args in cases:
             self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
             with self.subTest(manifest=manifest):
-                self.assertEqual(self.run_cli(*args, "--execute")[0], 1)
+                self.assertEqual(self.run_cli(*args, "--execute")[0], 2)
         self.assertEqual(self.docker.calls, [])
 
     def test_real_cli_reads_prepare_images_output_without_docker(self):
@@ -313,10 +417,10 @@ class ImagePullTests(unittest.TestCase):
         ids.write_text("task_a\ntask_b\n", encoding="utf-8")
         scripts = Path(pull.__file__).parent
         generated = subprocess.run([sys.executable, str(scripts / "prepare_images.py"), "--tasks-root", str(tasks),
-                                    "--ids", str(ids), "--output", str(self.manifest)], capture_output=True, text=True)
+                                    "--ids", str(ids), "--out", str(self.manifest)], capture_output=True, text=True)
         self.assertEqual(generated.returncode, 0, generated.stderr)
         result = subprocess.run([sys.executable, str(scripts / "pull_images.py"), "--manifest", str(self.manifest),
-                                 "--output", str(self.output), "--docker-bin", "nonexistent-docker-for-preview",
+                                 "--out", str(self.output), "--docker-bin", "nonexistent-docker-for-preview",
                                  "--registry-map", "ghcr.io=mirror.invalid/ghcr.io"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(json.loads(result.stdout)["images"]), 1)

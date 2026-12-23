@@ -1,6 +1,6 @@
 interface:
   display_name: "SGLang PD 分离部署"
-  short_description: "通过用户选择的连接方式部署 SGLang PD 分离服务，渲染参数并确认后执行。"
+  short_description: "按模板渲染并部署标准化 SGLang PD 分离推理服务（双确认关口与定向释卡）。"
   default_prompt: "使用 $sglang-pd-deploy 为指定节点生成 SGLang PD 分离部署计划，在对话中以 JSON 展示最终环境变量与启动参数，待我确认后执行。"
 
 policy:

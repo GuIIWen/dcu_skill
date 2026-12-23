@@ -32,6 +32,8 @@ def normalize(row):
             raise ValueError("prompt_tokens_details must be object or null")
         total = number(u.get("prompt_tokens"))
         read = number((details or {}).get("cached_tokens"))
+        if total is not None and read is not None and read > total:
+            raise ValueError(f"cache_read ({read}) exceeds input_total ({total})")
         result = dict(input_total=total, cache_read=read, cache_creation=None,
                       input_uncached=None if total is None or read is None else total-read,
                       output=number(u.get("completion_tokens")))
@@ -57,37 +59,47 @@ def normalize(row):
     return result
 
 
-def validate(row):
+VALID_KINDS = ("main", "subagent", "compaction", "unknown")
+VALID_STATUSES = ("success", "failed", "cancelled", "unknown")
+VALID_FORMATS = ("openai", "anthropic", "normalized")
+
+
+def validate(row, *, idx=None):
+    loc = f"record[{idx}]" if idx is not None else "record"
     if not isinstance(row, dict):
-        raise ValueError("record must be an object")
+        raise ValueError(f"{loc}: record must be a JSON object, got {type(row).__name__}")
     for k in IDS:
         if not isinstance(row.get(k), str) or not row[k].strip():
-            raise ValueError("missing nonempty string: " + k)
+            raise ValueError(f"{loc}: missing nonempty string '{k}', got {row.get(k)!r}")
+    loc = f"{loc}(req={row['request_id']!r},rev={row.get('revision')!r})"
     if type(row.get("revision")) is not int or row["revision"] < 0:
-        raise ValueError("revision must be a nonnegative integer")
-    if row.get("kind") not in ("main", "subagent", "compaction", "unknown"):
-        raise ValueError("invalid kind")
-    if row.get("status") not in ("success", "failed", "cancelled", "unknown"):
-        raise ValueError("invalid status")
-    if row.get("format") not in ("openai", "anthropic", "normalized"):
-        raise ValueError("invalid format")
+        raise ValueError(f"{loc}: revision must be a nonnegative integer, got {row.get('revision')!r}")
+    if row.get("kind") not in VALID_KINDS:
+        raise ValueError(f"{loc}: invalid kind {row.get('kind')!r} (expected one of {VALID_KINDS})")
+    if row.get("status") not in VALID_STATUSES:
+        raise ValueError(f"{loc}: invalid status {row.get('status')!r} (expected one of {VALID_STATUSES})")
+    if row.get("format") not in VALID_FORMATS:
+        raise ValueError(f"{loc}: invalid format {row.get('format')!r} (expected one of {VALID_FORMATS})")
     if "usage" not in row or (row["usage"] is not None and not isinstance(row["usage"], dict)):
-        raise ValueError("usage must be object or null")
+        raise ValueError(f"{loc}: usage must be object or null, got {row.get('usage')!r}")
     source = row.get("source")
     if not isinstance(source, dict) or any(not isinstance(source.get(k), str) or not source[k].strip()
                                           for k in ("path", "locator")):
-        raise ValueError("source.path and source.locator required")
+        raise ValueError(f"{loc}: source.path and source.locator required")
     if "seq" in row and (type(row["seq"]) is not int or row["seq"] < 0):
-        raise ValueError("seq must be a nonnegative integer")
+        raise ValueError(f"{loc}: seq must be a nonnegative integer, got {row.get('seq')!r}")
     if "context_reset" in row and type(row["context_reset"]) is not bool:
-        raise ValueError("context_reset must be a boolean")
-    normalize(row)
+        raise ValueError(f"{loc}: context_reset must be a boolean, got {row.get('context_reset')!r}")
+    try:
+        normalize(row)
+    except ValueError as exc:
+        raise ValueError(f"{loc}: {exc}") from exc
 
 
 def deduplicate(rows):
     groups = {}
-    for row in rows:
-        validate(row)
+    for idx, row in enumerate(rows, 1):
+        validate(row, idx=idx)
         key = tuple(row[k] for k in IDS)
         groups.setdefault(key, []).append(row)
     output = []
@@ -106,7 +118,7 @@ def deduplicate(rows):
             raise ValueError("seq/context_reset changed within one attempt: " + repr(key))
         ordered = [by_revision[i][1] for i in sorted(by_revision)]
         latest = ordered[-1]
-        chosen = next((r for r in reversed(ordered) if r["usage"]), latest)
+        chosen = next((r for r in reversed(ordered) if any(v is not None for v in normalize(r).values())), latest)
         out = {k: latest[k] for k in IDS + ("kind", "status", "format")}
         out.update({k: latest[k] for k in OPTIONAL if k in latest})
         out.update(normalize(chosen))
@@ -116,6 +128,9 @@ def deduplicate(rows):
         out["sources"] = sorted({json.dumps(r["source"], sort_keys=True, ensure_ascii=False)
                                  for r in group})
         out["sources"] = [json.loads(s) for s in out["sources"]]
+        conflicts = [r["conflict"] for r in group if isinstance(r.get("conflict"), dict)]
+        if conflicts:
+            out["conflicts"] = conflicts
         output.append(out)
     return output
 
@@ -131,6 +146,8 @@ def aggregate(rows):
     denominator = sum(r["input_total"] for r in eligible)
     return dict(requests=len(rows), metrics=metrics,
                 requests_without_any_usage=sum(all(r[k] is None for k in METRICS) for r in rows),
+                conflict_requests=sum(1 for r in rows if r.get("conflicts")),
+                conflict_records=sum(len(r.get("conflicts") or []) for r in rows),
                 status_counts={s: sum(r["status"] == s for r in rows)
                                for s in ("success", "failed", "cancelled", "unknown")},
                 cache_hit_rate_known_subset=sum(r["cache_read"] for r in eligible)/denominator
@@ -147,10 +164,14 @@ def build(rows):
         runs[run_id]["by_kind"] = {k: aggregate([r for r in subset if r["kind"] == k])
                                   for k in sorted({r["kind"] for r in subset})}
     unique_snapshots = len({tuple(r[k] for k in IDS) + (r["revision"],) for r in rows})
+    conflict_requests = sum(1 for r in requests if r.get("conflicts"))
+    conflict_records = sum(len(r.get("conflicts") or []) for r in requests)
     return requests, dict(schema_version=1, raw_records=len(rows), unique_requests=len(requests),
                           duplicate_records=len(rows)-unique_snapshots,
                           superseded_snapshots=unique_snapshots-len(requests),
-                          collapsed_records=len(rows)-len(requests), runs=runs,
+                          collapsed_records=len(rows)-len(requests),
+                          conflict_requests=conflict_requests, conflict_records=conflict_records,
+                          runs=runs,
                           scope="logged requests only; trials with no records require external inventory")
 
 
@@ -160,8 +181,14 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     try:
-        rows = [json.loads(line) for line in args.records.read_text(encoding="utf-8-sig").splitlines()
-                if line.strip()]
+        rows = []
+        for lineno, line in enumerate(args.records.read_text(encoding="utf-8-sig").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError as exc:
+                raise ValueError(f"{args.records}:line {lineno}: invalid JSON ({exc})") from exc
         requests, summary = build(rows)
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out/"requests.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False)+"\n"
@@ -179,7 +206,8 @@ def main():
                     for suffix in ("known_subtotal", "known_requests", "complete_total"):
                         flat[k+"_"+suffix] = agg["metrics"][k][suffix]
                 writer.writerow(flat)
-        print(json.dumps({"unique_requests": len(requests), "runs": list(summary["runs"]),
+        print(json.dumps({"unique_requests": len(requests), "conflict_requests": summary["conflict_requests"],
+                          "runs": list(summary["runs"]),
                           "out": str(args.out.resolve())}, ensure_ascii=False))
         return 0
     except (ValueError, OSError, TypeError, KeyError) as exc:

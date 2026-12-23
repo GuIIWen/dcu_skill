@@ -33,9 +33,20 @@ print(s)
 PY
 )
 D="/root/.gradle/wrapper/dists/gradle-8.7-bin/${HASH}"
+GRADLE_ZIP_SHA256="${GRADLE_ZIP_SHA256:-}"
 if [ ! -f "${D}/gradle-8.7-bin.zip.ok" ]; then
+  TMP_DL=$(mktemp -d)
+  trap 'rm -rf "$TMP_DL"' EXIT
+  curl -fL --retry 3 -o "${TMP_DL}/gradle-8.7-bin.zip" "${GRADLE_ZIP_URL}"
+  if [ -n "${GRADLE_ZIP_SHA256}" ]; then
+    act_sha=$(sha256sum "${TMP_DL}/gradle-8.7-bin.zip" | awk '{print $1}')
+    if [ "${act_sha}" != "${GRADLE_ZIP_SHA256}" ]; then
+      echo "ABORT: gradle-8.7-bin.zip sha256 mismatch (actual=${act_sha} expect=${GRADLE_ZIP_SHA256})" >&2
+      exit 1
+    fi
+  fi
   mkdir -p "${D}"
-  curl -fL --retry 3 -o "${D}/gradle-8.7-bin.zip" "${GRADLE_ZIP_URL}"
+  mv "${TMP_DL}/gradle-8.7-bin.zip" "${D}/gradle-8.7-bin.zip"
   (cd "${D}" && unzip -q -o gradle-8.7-bin.zip && touch gradle-8.7-bin.zip.ok)
 fi
 

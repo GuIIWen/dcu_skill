@@ -1,4 +1,4 @@
 interface:
   display_name: "节点初始化"
-  short_description: "通过用户提供的连接方式勘察并初始化 Ubuntu + DCU 节点（挂盘、Docker、驱动）"
+  short_description: "勘察并初始化 Ubuntu + DCU 节点（挂盘、Docker、驱动）"
   default_prompt: "使用 $node-setup 先对目标节点运行只读勘察脚本，列出磁盘、Docker 和驱动现状，待我确认后再执行后续步骤。"

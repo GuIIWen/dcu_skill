@@ -35,6 +35,6 @@ status 是执行状态，不决定消耗是否计入。原始题目 reward/excep
 
 ## 前缀缺口分解
 
-`python scripts/prefix_gap.py OUTPUT_DIR/requests.jsonl [--kind main] [--page 256] [--small 4096] [--detail gaps.jsonl]`。按 run/trial/session 分组、按 seq 排序；组内有请求缺 seq 记为 unordered，input_total 或 cache_read 为 null 记为 incomplete，两类都不参与分解，只计数。相邻两次调用（P=上次 input_total，T=本次 input_total，C=本次 cache_read）：首次调用或 context_reset 计 first（T-C）；否则 app 加 T-P，C>P 时 beyond 加 C-P，gap=max(0,P-C) 按 ≤page、≤small、更大分三档。恒等式 uncached=first+app-beyond+gap_page+gap_small+gap_big 不成立时脚本报错。每个 run 输出一行 JSON；`--detail` 每个 big gap 输出一行，含 seq、P、C、T、prev_output、shrink（T<P）和来源。
+`python scripts/prefix_gap.py OUTPUT_DIR/requests.jsonl [--kind main] [--page 256] [--small 4096] [--detail gaps.jsonl]`。按 run/trial/session 分组、按 seq 排序；组内有请求缺 seq 或存在重复 seq 记为 unordered，input_total 或 cache_read 为 null 记为 incomplete，两类都不参与分解，只计数。相邻两次调用（P=上次 input_total，T=本次 input_total，C=本次 cache_read）：首次调用或 context_reset 计 first（T-C）；否则按物理可复用上界 `M = min(P, T)` 分解为非负新增 `app = max(0, T - P)`、复用生成 `beyond = max(0, C - P)` 与真实前缀缺口 `gap = max(0, M - C)`（严格满足 `0 <= gap <= T - C`，按 `<=page` / `<=small` / 更大分三档），上下文收缩另记 `shrink_pairs` 与 `shrink_tokens = max(0, P - T)`，不再把裁剪掉的 token 伪装成负 `app` 或虚假 `gap_big`。恒等式 `uncached = first + app - beyond + gap_page + gap_small + gap_big` 与物理边界不成立时脚本报错。每个 run 输出一行 JSON；`--detail` 每个 big gap 输出一行，含 seq、P、C、T、gap、prev_output、shrink（T<P）和来源。
 
 `--page` 要按引擎的 page/block 大小设置（sglang 的 page_size，vLLM 的 block_size），256 只是默认值。beyond>0 表示复用到了上一轮生成的 token。big gap 只说明上一轮前缀未被复用，原因（缓存驱逐、模板改写历史、shrink 时的上下文裁剪）要另行核实。

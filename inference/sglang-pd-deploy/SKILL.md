@@ -1,13 +1,16 @@
 ---
 name: sglang-pd-deploy
-description: 按渲染后的部署计划，在用户提供的连接方式上部署、重启、停止并验收 SGLang PD 分离推理服务（xPyD + Mooncake + sglang_router）。连接方式可以是 SSH、跳板机、Ansible、Kubernetes exec/cp、remote-linux MCP、CI runner 或其它能执行目标命令并传输文件的方案；本 skill 不要求或安装特定远端连接工具。仅限 SGLang PD 分离、单机实例；可切换模型和版本，单独配置 CPU HiCache、Mooncake Store 和 MTP。
+description: 按模板渲染部署、重启、停止并验收标准化 SGLang PD 分离推理服务（单机或多节点，每个 P/D 实例完整落在单台机器，xPyD + Mooncake + sglang_router），提供两道硬确认关口、零手拼命令与定向释卡验收。单实例跨节点 TP/EP、探索优化、非 PD 或 vLLM 改用 dcu-serve-deploy。
+metadata:
+  version: "0.2.0"
 ---
 
 # sglang PD 分离部署
 
 ## 适用范围与核心约定
 
-- **仅支持 SGLang PD 分离、单机实例**（prefill + decode + mooncake + sglang_router，xPyD；每实例 `cards <= cards_per_node`）。其它推理框架、非 PD 分离、跨节点单实例（多机 TP/EP）均不支持；`scripts/render.py` 会在校验阶段直接拒绝跨节点配置。
+- **仅支持标准化 SGLang PD 分离（单机或多节点，但每个 P/D 实例须完整落在单台机器上，即 `cards <= cards_per_node`）**（prefill + decode + mooncake + sglang_router，xPyD）。单实例跨节点 TP/EP、其它推理框架（如 vLLM）、非 PD 分离，或高频探索期调参（不想走完整 TOML/JSON 重渲染流程），请直接改用 **`dcu-serve-deploy`**，不要硬套本模板；`scripts/render.py` 会在校验阶段直接拒绝单实例跨节点配置。
+- **目标场景门槛（可选 `[scenario]` 段）**：可在 `deploy.toml` 中声明 `purpose = "target" | "smoke"`、`min_context_length`（`target` 时必填，如 `262144`）、`target_concurrency`（配合 `target_concurrency_scope = "per_role" | "per_instance"`）与可选 `allow_pd_mismatch`。正式测试（`target`）下 `context-length < min_context_length` 或未声明的 P/D 容量差异会在渲染阶段直接拦截；未写 `[scenario]` 的旧配置标记为 `undeclared`（不自动背书为正式目标场景）。严禁为绕过启动 OOM 或图省事而静默缩减上下文长度、并发上限或关闭关键特性；确需降配排障必须显式标为 `purpose = "smoke"`。
 - **可切换项**：模型（`[model] dir`、`served_model_name`）和 SGLang 版本（`[image] ref`）。模板默认参数面向 DeepSeek-V4-Flash + SGLang 0.5.18，换模型/版本后需按实际调整 `[env.*]` / `[args.*]`，渲染器不代为校验语义兼容性。
 - **宿主机与容器模型路径**：`container.model_root` 以只读挂载到容器 `/model`，宿主机 `${model_root}/${model.dir}` 对应容器 `/model/${model.dir}`，容器检查必须确认 `config.json` 存在。
 - **功能开关（`[features]`，默认全开）**：修改 `hicache`、`mooncake`（仅控制 L3 Store，保留 PD Transfer Engine）或 `mtp` 必须写入 `deploy.toml` 或 `--params` JSON 并重新渲染，不可仅口头记录。`hicache=true, mooncake=false` 保留 CPU HiCache 且关闭 Store；`hicache=false` 同时关闭 Store；默认 `--json-model-override-args '{"dsv4_reasoning_effort_profile":"official"}'` 与两项开关无关，关闭时保留。参数归属与日志判别（注意 `KV Cache is allocated` 不代表开启 HiCache）详见 [功能开关与参数归属](references/features.md)。
@@ -20,8 +23,8 @@ description: 按渲染后的部署计划，在用户提供的连接方式上部�
 3. **服务只在容器内运行**：mooncake master、sglang worker、router 及其运行期检查均通过 `plan.json` 中的 `docker exec` 在目标容器内执行，不在宿主机直接起服务或装依赖。
 4. **环境检查只认镜像或目标容器**：目标容器未建时用 `image.tools_check_cmd`（`docker run --rm`，不挂设备、不起服务）；目标容器已存在用 `tools_check_cmd`（`docker exec`）。**严禁借用节点上其他容器判断环境**。
 5. **启动阶段连续推进**：第 8 步开始后，日志无致命报错则自动推进至第 9 步验收完成，不在组件间停下询问“是否继续”；仅在致命报错、超 `startup_timeout_s` 或全部验收完成时停下。
-6. **不动共享基础设施**：不改/不重启 docker，不改宿主机网络，不占已有占用卡/端口，不 `pkill` 他人进程，未经用户明确点名不删容器（含 `on_conflict = "recreate"`）。失败时按 `stop_order` 停掉本次已起进程、**保留容器**并报告失败步骤与日志路径。
-7. **短轮询**：`exec` 默认超时 60 秒；拉镜像、服务启动均后台起、短轮询。
+6. **不动共享基础设施与定向释卡**：不改/不重启 docker，不改宿主机网络，不占他人卡/端口，不 `pkill` 他人进程；未经点名不删容器（含 `on_conflict = "recreate"`）。容器就绪后跑 `record_owner_cmd` 原子登记 64 位 ID 与 `StartedAt`，`stop_cmd`/`rm_cmd` 均先核验 `.owner` 并按 64 位 ID 执行。失败或停服时按 `stop_order` 停自有进程、**保留容器**，并跑 `nodes[].stop_verify_cmd` 仅核验自有容器、PGID、端口与分配卡号（**严禁全局 `kfd=0`**），未确认释卡标为 `cleanup_pending`。
+7. **启动前复核与短轮询**：`exec` 默认超时 60 秒；拉镜像、服务启动均后台起、短轮询。若第 2 步预检与第 8 步启动之间经过拉镜像或较长等待，启动前紧贴着再复核一次 `cards_check_cmd` 与端口/容器身份以缩小共享节点竞态窗口（无外部租约时复核仅缩小窗口，不构成原子独占）。
 
 ## 流程
 
@@ -63,7 +66,7 @@ description: 按渲染后的部署计划，在用户提供的连接方式上部�
 ### 6. 准备目录与容器（镜像工具检查通过 + 参数确认后）
 
 1. 每节点以宿主机用户执行 `nodes[].prepare_dirs_cmd`（先建可写目录，避免容器 root 抢建）。
-2. 按预检结论对 `containers[]` 执行 `run_cmd` / 复用 / `start_cmd`（`recreate` 须已单独确认容器名后 `rm_cmd` 再 `run_cmd`）。
+2. 按预检结论对 `containers[]` 执行 `run_cmd` / 复用 / `start_cmd`（`recreate` 须已单独确认容器名，并用 `ownership_check_cmd` 核对后按已核验完整 ID 执行 `rm_cmd` 再 `run_cmd`），随后对每个容器执行 `record_owner_cmd` 登记 64 位完整容器 ID 与 `StartedAt`。
 3. 对每个目标容器执行 `tools_check_cmd`、`write_check_cmd`（确认工具、模型 `config.json`、`work_dir` 可写；复用老容器以此步为准）。仅 Store 开启且 `prefill_1` 缺 `rpc_port_ok` 时，提示用户把 `mooncake.rpc_port` 改回 50051 并重新渲染。
 
 ### 7. 上传文件与校验
@@ -86,15 +89,16 @@ description: 按渲染后的部署计划，在用户提供的连接方式上部�
 
 ### 9. 验收与交付
 
-主流程复查以下 5 项全部通过方算部署成功：
+主流程复查以下 6 项全部通过方算部署成功：
 
 1. 每个 prefill/decode 的 `health_cmd` = `200`。
-2. Store 开启时，每个 prefill member 的 `mooncake_ok_cmd` 等于 `mooncake_expected`；Store 关闭时跳过。
-3. Store 开启时，`mooncake.mem_cmd` 总量等于 `mooncake.expected_total`；Store 关闭时跳过。
-4. 在 `prefill_1` 容器执行 `final_curl_validate_batch_cmd`（`timeout=660`），确认按 prefill 数量发出的请求均有非空 `content` 或 `reasoning_content`，并核对 router 日志按 `round_robin` 覆盖全部 prefill。
-5. 执行 `router.flush_cache_check_cmd`，末行必须为 `200 ok`（否则部署未通过，按排障手册处理）。
+2. **启动日志容量核对**：对每个实例 rank0 执行 `log_capacity_cmd`（日志缺失或缺少容量关键行返回退出码 2 与 `CAPACITY_STATUS=INCONCLUSIVE`），逐实例核对启动日志中**实际生效 `context_len`**（不得被模型配置静默截断，正式场景须满足 `>= min_context_length`）以及**单实例实际分配的 `KV Cache` 总 token 容量**是否支撑目标上下文与并发；不满足或返回 `INCONCLUSIVE` 时不得宣称覆盖目标场景。
+3. Store 开启时，每个 prefill member 的 `mooncake_ok_cmd` 等于 `mooncake_expected`；Store 关闭时跳过。
+4. Store 开启时，`mooncake.mem_cmd` 总量等于 `mooncake.expected_total`；Store 关闭时跳过。
+5. 在 `prefill_1` 容器执行 `final_curl_validate_batch_cmd`（`timeout=660`），确认按 prefill 数量发出的请求均有非空 `content` 或 `reasoning_content`，并核对 router 日志按 `round_robin` 覆盖全部 prefill。
+6. 执行 `router.flush_cache_check_cmd`，末行必须为 `200 ok`（否则部署未通过，按排障手册处理）。
 
-验收通过后汇报：对外地址（`router.url` + `/v1`）、模型名、各组件日志路径、`plan.json`/`params.json` 路径（可直接交给 `experiment-manifest` 或 `prefix-cache-probe`）以及停服方法。
+验收通过后汇报：对外地址（`router.url` + `/v1`）、模型名、用途分级（`target`/`smoke`）及实测 `context_len` / KV 容量、各组件日志路径、`plan.json` 独立入口路径（同目录 `params.json` 为自动发现的补充参数文件，按 `cache_probe.py --from-plan build/plan.json` 或 `from_pd_plan.py --plan build/plan.json [--params build/params.json]` 交接，不可把 `params.json` 单独当作入口）以及停服与定向释卡验收方法（`stop_order` + `nodes[].stop_verify_cmd`）。
 
 ## 运维与排障
 

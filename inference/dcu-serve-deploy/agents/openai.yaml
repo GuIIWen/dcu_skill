@@ -1,0 +1,4 @@
+interface:
+  display_name: "DCU 灵活推理部署"
+  short_description: "灵活部署与调优 DCU/HCU 容器推理服务（SGLang/vLLM/PD/非 PD），执行场景门槛、卡检查、容量核验与定向释卡护栏"
+  default_prompt: "使用 $dcu-serve-deploy 先明确本次用途分级与最低场景门槛（如 min_context_length），对目标节点做只读卡/盘检查，再落盘启动脚本经我确认后部署与验收。"

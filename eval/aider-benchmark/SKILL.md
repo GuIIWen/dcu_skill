@@ -1,6 +1,8 @@
 ---
 name: aider-benchmark
-description: 通过用户提供的连接方式（SSH/跳板机/Ansible/Kubernetes exec/remote-linux MCP/人工执行等）在 Docker 容器里安装并运行 aider polyglot benchmark（225 道 Exercism 习题，cpp/go/java/javascript/python/rust），对接任意 OpenAI 兼容推理端点。覆盖镜像与工具链准备、容器启动、参数与超时配置、结果汇总，以及单请求复现思考阶段重复循环。当用户要搭建 aider benchmark 环境、跑 polyglot 评测、调参、汇总对照结果或排查超时/循环时使用。
+description: 在 Docker 容器内安装并运行 aider polyglot benchmark（225 题），对接任意 OpenAI 兼容推理端点，含参数与三层超时模板、结果汇总对比及单请求思考循环复现。通过用户提供的任意连接方式执行，不要求本地加速卡。
+metadata:
+  version: "0.2.0"
 ---
 
 # aider polyglot benchmark
@@ -11,7 +13,7 @@ description: 通过用户提供的连接方式（SSH/跳板机/Ansible/Kubernete
 
 ## 必须遵守
 
-1. benchmark 会执行模型生成的代码，**只在容器内运行，不在宿主机运行**。
+1. benchmark 会执行模型生成的代码，**只在容器内运行，不在宿主机运行**；`scripts/run_container.sh` 默认将 `AIDER_DIR` 以 `:ro` 只读挂载（建议同时设置独立 `RESULTS_DIR` 使数据集只读挂载，并尽量通过隔离网关/代理避免在执行不受信任代码的容器内直接放置生产级 API key）。
 2. 开跑前确认目标推理服务空闲且已获授权（如后端提供负载端点，例如 sglang 的 `/get_load`，先确认 `num_reqs` 为 0）；不停、不改他人服务和容器。
 3. 检查后台进程用 `pgrep -f '[b]enchmark.py <运行名>'` 或查结果文件，不用裸 `pgrep -f`（避免匹配到外层 shell）。
 4. 长任务用 `docker exec -d ... setsid nohup ... &` 放后台，单次轮询控制在约 100 秒内；遇到短时连接中断等待后重试。
@@ -24,7 +26,7 @@ description: 通过用户提供的连接方式（SSH/跳板机/Ansible/Kubernete
 
 - 镜像：`docker images aider_run`。
 - 代码与数据集：确认用户提供的 `<AIDER_DIR>`（含 `benchmark/`）和 `<BENCH_DIR>/polyglot-benchmark`（六个语言目录）。
-- 端点可达：`curl -fsS <OPENAI_API_BASE>/models`。
+- 端点可达与上下文容量：`curl -fsS <OPENAI_API_BASE>/models`，并确认被测服务实际生效的上下文上限足以覆盖多轮 diff 与长思考输出预算（避免服务端被降配到过小上下文导致大面积截断）。
 - **数据集常见坑**：
   - Java `gradlew`：若来自 Windows/zip 解压，可能带 CRLF 或缺少可执行位（运行报 127）。用 `head -1 gradlew | od -c` 和 `ls -l gradlew` 检查；修复思路为去 `\r` 并 `chmod +x`（**未在本仓库实测**，用前先在单题试跑）。
   - JS 依赖：若习题目录缺少 `node_modules` 且镜像内无 `/npm-install`，需在容器内对各 JS 习题目录补装依赖。
@@ -50,20 +52,20 @@ OPENAI_API_BASE="http://<host>:<port>/v1" \
 bash <SKILL>/scripts/run_container.sh
 ```
 
-可选变量见 `scripts/run_container.sh` 头部（`AIDER_IMAGE`、`CONTAINER_NAME`、`BENCH_DIR`、`OPENAI_API_KEY`、`MEMORY`）。因 `docker commit` 不保留挂载与内存限制，必须通过该脚本带齐参数启动。
+可选变量见 `scripts/run_container.sh` 头部（`AIDER_IMAGE`、`CONTAINER_NAME`、`BENCH_DIR`、`RESULTS_DIR`、`OPENAI_API_KEY`、`MEMORY`）。因 `docker commit` 不保留挂载与内存限制，必须通过该脚本带齐参数启动。
 
 ### 4. 运行 benchmark
 
-先从 `<SKILL>/assets/model-settings.example.yml`（或 `model-settings-temp1.example.yml`）复制一份到工作目录，将 `<MODEL_NAME>` 替换为实际模型名（与 `--model openai/<MODEL_NAME>` 保持一致），再在 `<BENCH_DIR>` 下新建独立结果子目录：
+先从 `<SKILL>/assets/model-settings.example.yml`（或 `model-settings-temp1.example.yml`）复制一份到工作目录，将 `<MODEL_NAME>` 替换为实际模型名（与 `--model openai/<MODEL_NAME>` 保持一致）。若启动容器时设置了 `RESULTS_DIR`，容器内结果根目录 `$AIDER_BENCHMARK_DIR` 为 `/results`（数据集仍只读位于 `/benchmarks/polyglot-benchmark`）；未设 `RESULTS_DIR` 时为 `/benchmarks`。在宿主机结果根目录（`<RESULTS_DIR>` 或 `<BENCH_DIR>`）下新建独立子目录并放入 `model-settings.yml`：
 
 ```bash
-mkdir -p <BENCH_DIR>/<子目录>
-docker exec -d -w /aider <容器名> bash -lc "export AIDER_BENCHMARK_DIR=/benchmarks/<子目录> \
+mkdir -p <结果根目录>/<子目录>
+docker exec -d -w /aider <容器名> bash -lc "export AIDER_BENCHMARK_DIR=\${AIDER_BENCHMARK_DIR:-/benchmarks}/<子目录> \
   OPENAI_API_BASE=<OPENAI_API_BASE> AIDER_OPENAI_API_BASE=<OPENAI_API_BASE> OPENAI_API_KEY=\${OPENAI_API_KEY:-EMPTY}; \
   setsid nohup ./benchmark/benchmark.py <运行名> --model openai/<MODEL_NAME> --edit-format diff \
   --threads 8 --tries 2 --num-tests 16 --reasoning-effort max \
-  --read-model-settings /benchmarks/<子目录>/model-settings.yml \
-  --exercises-dir /benchmarks/polyglot-benchmark --new > /benchmarks/<子目录>/bench.log 2>&1 < /dev/null &"
+  --read-model-settings \"\$AIDER_BENCHMARK_DIR/model-settings.yml\" \
+  --exercises-dir /benchmarks/polyglot-benchmark --new > \"\$AIDER_BENCHMARK_DIR/bench.log\" 2>&1 < /dev/null &"
 ```
 
 - 工作目录必须为 `/aider`；结果目录名 `<UTC 时间>--<运行名>` 使用 UTC 时间。
@@ -76,14 +78,16 @@ docker exec -d -w /aider <容器名> bash -lc "export AIDER_BENCHMARK_DIR=/bench
 ```bash
 python3 <SKILL>/scripts/summarize_results.py <结果目录>
 python3 <SKILL>/scripts/summarize_results.py <目录A> --vs <目录B> --tsv diff.tsv
-docker exec -w /aider <容器名> ./benchmark/benchmark.py --stats /benchmarks/<子目录>/<结果目录>
+docker exec -w /aider <容器名> bash -lc './benchmark/benchmark.py --stats "${AIDER_BENCHMARK_DIR:-/benchmarks}/<子目录>/<结果目录>"'
 ```
 
 - `pass_rate_2` 是累计通过率（第 1 或第 2 次通过均计入）。
 - 只有 `exception`、无 `tests_outcomes` 表示环境/工具链崩溃；汇总脚本会列出最后一行异常。
-- **零 token 却通过**通常是起始代码本身可过测试（非模型贡献），汇总脚本会单独标出。
+- 缺失 `completion_tokens` 会保持未知并单独统计 `unknown_completion_tokens`，绝不归零；只有显式 `completion_tokens=0` 且通过才标为**零 token 却通过**（多半是起始代码本身可过测试，非模型贡献）。
+- 传入不存在目录或空目录/错误目录层级时，汇总脚本直接返回退出码 2（跟踪尚未开始运行的计划题集时请显式传 `--expected-tasks`）；`--vs` 配合 `--tsv diff.tsv` 会导出包含双方结果、归属与通过变化的逐题对照表。
 - 统计超时请数 `grep -c 'litellm.Timeout' bench.log`，不要直接数单词 `Timeout`（会混入语言测试框架的超时日志）。
 - `benchmark.py` 固定使用非流式（`stream=False`），超时前无法看到中途输出。
+- **条件登记与用量核对交接**：汇总结果后，可将模型/镜像/生效上下文上限与 `model-settings.yml`、固定题集范围交给 `experiment-manifest` 记录为中立实验清单，将原始请求/用量证据交给 `token-ledger` 或 `regression-evidence` 核验可比性（均无强依赖）。
 
 ### 6. 单请求复现思考循环
 

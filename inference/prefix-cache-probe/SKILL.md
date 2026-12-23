@@ -1,6 +1,8 @@
 ---
 name: prefix-cache-probe
-description: 在任意 OpenAI 兼容端点上探测前缀缓存行为（重复、追加、中途截断、复用生成 token、多轮会话），可多端点对照。用于判断引擎或部署的缓存是否按预期命中，例如两个平台上同一 agent 的未缓存输入差距很大时。离线轨迹分析用 token-ledger。
+description: 在任意 OpenAI 兼容端点上主动探测前缀缓存命中行为（repeat/append/mid/gen/session），支持直读 sglang-pd-deploy 的 plan.json 与 dcu-serve-deploy 的 deploy_record.json 做多端点对照。用于排查冷热缓存异常；离线轨迹分析用 token-ledger。
+metadata:
+  version: "0.2.0"
 ---
 
 # 前缀缓存探针
@@ -16,8 +18,8 @@ description: 在任意 OpenAI 兼容端点上探测前缀缓存行为（重复�
    python scripts/cache_probe.py ...同上... --out results.jsonl --execute
    ```
 
-   URL 是 `/v1` 根。若被测服务由 `sglang-pd-deploy` 部署，也可直接用 `--from-plan A=/path/to/plan.json`（可选 `|KEY_ENV`）自动读取 `router.url`、`served_model_name` 以及同目录 `params.json` 中的 `page-size`。`--page` 按引擎的 page/block 大小设置（sglang 的 `page_size`，vLLM 的 `block_size`），未指定且无法从 `params.json` 唯一确定时默认 256。默认 `--api chat`；`--ignore-eos` 是 sglang/vLLM 扩展参数，只在需要固定生成长度时加。
-3. 输出每个请求一行（prompt_tokens、cached_tokens、ideal_cached、verdict 等），最后每个端点每个用例一行汇总。verdict：请求失败为 ERROR；cached_tokens 缺失为 UNKNOWN，不当 0；没有理想值为 INFO；`cached >= ideal - page` 为 HIT；大于 0 为 PARTIAL；否则 MISS。mid 用例的理想值按词比例估算，标 `ideal_approx`。有 ERROR 时退出码为 1。
+   URL 是 `/v1` 根。若被测服务由 `sglang-pd-deploy` 或 `dcu-serve-deploy` 部署，可用独立入口 `--from-plan A=/path/to/plan.json` 或 `--from-record A=/path/to/deploy_record.json`（两参数互通，可选 `|KEY_ENV`；`params.json` 仅作 `plan.json` 同目录自动发现的补充参数文件，不能单独传入，读取时自动核验 `params_sha256`/`render_id`）。`--page` 按引擎的 page/block 大小设置（sglang 的 `page_size`，vLLM 的 `block_size`）；未指定 `--page` 且未能在全部端点间唯一确定页长时，一律回退 256、在预览中标 `page_source="default_fallback"` 并向 stderr 输出 `WARN`。默认 `--api chat`；`--ignore-eos` 是 sglang/vLLM 扩展参数，只在需要固定生成长度时加。
+3. 输出每个请求一行（prompt_tokens、cached_tokens、ideal_cached、verdict 等），最后每个端点每个用例一行汇总。verdict：请求失败或返回非法 usage 计数为 ERROR（非法计数不参与后续步计算）；cached_tokens 缺失为 UNKNOWN，不当 0；没有理想值为 INFO；0 命中为 MISS；`repeat` 用例或单页边界（`ideal <= page`）要求 `cached >= ideal` 方判 HIT，其余多页用例满足 `cached >= ideal - page` 且 `cached/ideal >= 0.85` 判 HIT，其余非零命中为 PARTIAL。mid 用例的理想值按词比例估算，标 `ideal_approx`；`gen` 用例遇推理模型空 `content` 会标 `INFO` 提示改用 `--api completions`。有 ERROR 时退出码为 1。
 
 ## 解读
 

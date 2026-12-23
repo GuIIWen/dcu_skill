@@ -18,7 +18,7 @@ cache: {state: unknown, routing_policy: null, dp_affinity: null, router_paramete
 run: {job_name: null, repeat: null, start_utc: null, end_utc: null, exit_code: null}
 ```
 
-`null/unknown` 表示未知，不以推测补齐。URL 不携带密钥；采集环境只列必要字段，不导出完整 env。各轮命令、manifest、stderr/stdout、job config 与原始结果保存到独立目录。配置哈希需覆盖 agent 模板、网关钩子、实际 tokenizer/chat template 和本地补丁等会影响对照的输入。
+`null/unknown` 表示未知，不以推测补齐。URL 不携带密钥；采集环境只列必要字段，不导出完整 env。各轮命令、manifest、stderr/stdout、job config 与原始结果保存到独立目录。配置哈希需覆盖 agent 模板、网关钩子、实际 tokenizer/chat template 和本地补丁等会影响对照的输入。若当前环境已安装 `experiment-manifest`，可将上述字段直接映射为通用 `manifest v1` JSON（`ids_sha256` 对应 `workload_hash`，多轮轨迹上下文要求写入 `target_constraints.min_context_length`），避免重复维护两套清单口径。
 
 ## 冒烟与运行模板
 
@@ -112,7 +112,7 @@ python3 "$SKILL_DIR/scripts/run_subset.py" --repo "$REPO" --ids "$IDS" \
 - 核对计划题数 N、实际启动数、真正有模型调用数、可评分数、resolved 数、错误数以及原始/复评分映射。oracle/nop 本来不调模型，不套用零调用异常判定。
 - 报告计划题集上的 resolved/N，并单列基础设施失败；若补充过滤后子集结果，明确分母与过滤规则，不能只报告“有效样本”提高成功率。
 - 缺调用、缺 usage、usage=0、null 是不同情况。Harbor result.json 的 token 字段可能为空，改查原始轨迹；不要把缺失填 0。没有模型请求的题不纳入模型 token 均值，但仍进入运行完整性对账。
-- Claude Code：读取主会话和 subagents 原始 JSONL；同文件按 `message.id` 去重，用同一响应最后一条非空 usage；排除 synthetic/API error。跨文件重复副本需按可验证的请求 ID 处理，不能随意按文本去重。
+- Claude Code：读取主会话和 subagents 原始 JSONL；同文件按 `message.id` 去重，用同一响应最后一条非空 usage；排除 synthetic/API error。跨文件重复副本需按可验证的请求 ID 处理，不能随意按文本去重。若当前环境已安装 `token-ledger`，优先直接复用其 `adapt_claude_code.py`、`ledger.py` 与 `prefix_gap.py`（自动跳过恢复/分叉会话副本并校验恒等式），无需手写重复统计脚本。
 - mini：原始 `assistant.extra.response.usage` 是历史可靠位置；检查 trajectory 版本。重试、compaction、subagents 的纳入范围明确说明。
 - OpenAI：prompt_tokens 通常含缓存，cached_tokens 是子集；Anthropic：总输入通常为 input_tokens + cache_read_input_tokens + cache_creation_input_tokens。先核对该网关转换，再统计，不能把两者 input 名字相同就直接相加。reasoning_tokens 缺失不等于 0。
 - 汇总缓存命中率用 Σcache_read/Σtotal_input，不对各题百分比做无权平均。累计输入包含每轮重发的历史，不代表唯一文本、实际 prefill 计算量或费用。

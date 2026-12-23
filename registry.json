@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "repository": "dcu_skill",
+  "visibility_policy": "public_sanitized",
+  "skills": [
+    {
+      "name": "node-setup",
+      "path": "deploy/node-setup",
+      "tier": "core",
+      "visibility": "public",
+      "upstream_visibility": "public",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "dcu_skill maintainers",
+      "source": "dcu_skill",
+      "version": "0.2.0",
+      "local_patch": ""
+    },
+    {
+      "name": "dcu-serve-deploy",
+      "path": "inference/dcu-serve-deploy",
+      "tier": "core",
+      "visibility": "public",
+      "upstream_visibility": "public",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "dcu_skill maintainers",
+      "source": "dcu_skill",
+      "version": "0.1.0",
+      "local_patch": ""
+    },
+    {
+      "name": "precision-triage",
+      "path": "inference/precision-triage",
+      "tier": "core",
+      "visibility": "public",
+      "upstream_visibility": "public",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "dcu_skill maintainers",
+      "source": "dcu_skill",
+      "version": "0.1.8",
+      "local_patch": ""
+    },
+    {
+      "name": "prefix-cache-probe",
+      "path": "inference/prefix-cache-probe",
+      "tier": "core",
+      "visibility": "public",
+      "upstream_visibility": "public",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "dcu_skill maintainers",
+      "source": "dcu_skill",
+      "version": "0.2.0",
+      "local_patch": ""
+    },
+    {
+      "name": "sglang-pd-deploy",
+      "path": "inference/sglang-pd-deploy",
+      "tier": "domain",
+      "visibility": "public",
+      "upstream_visibility": "internal",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "SkillHub maintainers / dcu_skill local sync",
+      "source": "das/SkillHub:skills/sglang-pd-deploy",
+      "version": "0.2.0",
+      "local_patch": "Sanitized public mirror with Mooncake Store split, TBO decoupling, scenario gate, stop verification, and offline unit tests; keep internal-only patches in SkillHub"
+    },
+    {
+      "name": "aider-benchmark",
+      "path": "eval/aider-benchmark",
+      "tier": "domain",
+      "visibility": "public",
+      "upstream_visibility": "public",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "dcu_skill maintainers",
+      "source": "dcu_skill",
+      "version": "0.2.0",
+      "local_patch": ""
+    },
+    {
+      "name": "experiment-manifest",
+      "path": "eval/experiment-manifest",
+      "tier": "core",
+      "visibility": "public",
+      "upstream_visibility": "public",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "dcu_skill maintainers",
+      "source": "dcu_skill",
+      "version": "0.2.0",
+      "local_patch": ""
+    },
+    {
+      "name": "regression-evidence",
+      "path": "eval/regression-evidence",
+      "tier": "core",
+      "visibility": "public",
+      "upstream_visibility": "public",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "dcu_skill maintainers",
+      "source": "dcu_skill",
+      "version": "0.2.0",
+      "local_patch": ""
+    },
+    {
+      "name": "swe-bench-run",
+      "path": "eval/swe-bench-run",
+      "tier": "domain",
+      "visibility": "public",
+      "upstream_visibility": "public",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "dcu_skill maintainers",
+      "source": "dcu_skill",
+      "version": "0.2.0",
+      "local_patch": ""
+    },
+    {
+      "name": "token-ledger",
+      "path": "eval/token-ledger",
+      "tier": "core",
+      "visibility": "public",
+      "upstream_visibility": "public",
+      "license": "LicenseRef-MITNC-1.0",
+      "owner": "dcu_skill maintainers",
+      "source": "dcu_skill",
+      "version": "0.2.0",
+      "local_patch": ""
+    }
+  ]
+}
