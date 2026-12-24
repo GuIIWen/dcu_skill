@@ -3,7 +3,7 @@
 
 Usage:
   python scripts/manage.py list
-  python scripts/manage.py install [--profile all|core|domain|dcu|eval|generic] [--skill NAME ...] [--target DIR ...] [--dry-run]
+  python scripts/manage.py install [--profile all|infra|methodology|benchmark|dcu|eval|generic] [--skill NAME ...] [--target DIR ...] [--dry-run]
   python scripts/manage.py check
   python scripts/manage.py export-manifest [--out PATH]
   python scripts/manage.py test [--skill NAME ...]
@@ -31,17 +31,19 @@ SKILL_GROUPS = ("deploy", "inference", "eval")
 
 PROFILES = {
     "all": None,
-    "core": (
+    "infra": (
         "node-setup",
         "dcu-serve-deploy",
+        "sglang-pd-deploy",
+    ),
+    "methodology": (
         "precision-triage",
         "prefix-cache-probe",
         "experiment-manifest",
         "regression-evidence",
         "token-ledger",
     ),
-    "domain": (
-        "sglang-pd-deploy",
+    "benchmark": (
         "aider-benchmark",
         "swe-bench-run",
     ),
@@ -94,7 +96,7 @@ CREDENTIAL_RES = (
 )
 HIGH_CONF_CRED_RE = CREDENTIAL_RES[1]
 BAD_DESC_PREFIXES = ("通过用户提供的连接方式", "通过用户选择的连接方式")
-VALID_TIERS = ("core", "domain")
+VALID_TIERS = ("infra", "methodology", "benchmark")
 VALID_VISIBILITIES = ("public", "internal")
 VALID_VIS_POLICIES = ("public_sanitized", "internal")
 
@@ -279,8 +281,7 @@ def validate_registry(reg: dict | None, skills: list, reg_err: str | None = None
 
     seen_names: set[str] = set()
     by_name = {s["name"]: s for s in skills}
-    core_set = set(PROFILES["core"])
-    domain_set = set(PROFILES["domain"])
+    tier_sets = {t: set(PROFILES[t]) for t in VALID_TIERS}
 
     for idx, entry in enumerate(reg["skills"]):
         if not isinstance(entry, dict) or not _nonempty_str(entry.get("name")):
@@ -300,11 +301,8 @@ def validate_registry(reg: dict | None, skills: list, reg_err: str | None = None
         tier = entry.get("tier")
         if tier not in VALID_TIERS:
             errors.append(f"registry.json invalid tier for {name}: {tier!r}")
-        else:
-            if tier == "core" and name not in core_set:
-                errors.append(f"registry.json tier='core' for {name} disagrees with PROFILES['core']")
-            elif tier == "domain" and name not in domain_set:
-                errors.append(f"registry.json tier='domain' for {name} disagrees with PROFILES['domain']")
+        elif name not in tier_sets[tier]:
+            errors.append(f"registry.json tier={tier!r} for {name} disagrees with PROFILES[{tier!r}]")
         vis = entry.get("visibility")
         if vis not in VALID_VISIBILITIES:
             errors.append(f"registry.json invalid visibility for {name}: {vis!r}")
@@ -409,14 +407,14 @@ def cmd_list(args) -> int:
     profile = getattr(args, "profile", "all") or "all"
     selected = select_skills(skills, profile, [])
     reg_by_name = {e["name"]: e for e in reg["skills"]}
-    print(f"{'SKILL':<22} {'TIER':<7} {'VER':<7} {'PROFILES':<26} {'PATH':<30} {'DISPLAY NAME'}")
-    print("-" * 116)
+    print(f"{'SKILL':<22} {'TIER':<12} {'VER':<7} {'PROFILES':<30} {'PATH':<30} {'DISPLAY NAME'}")
+    print("-" * 124)
     for s in selected:
         dname = s["openai"].get("display_name", "-")
         tier = reg_by_name[s["name"]]["tier"]
         ver = s["fm"].get("version", "-")
         profs = ",".join(_profiles_for_skill(s["name"]))
-        print(f"{s['name']:<22} {tier:<7} {ver:<7} {profs:<26} {s['rel']:<30} {dname}")
+        print(f"{s['name']:<22} {tier:<12} {ver:<7} {profs:<30} {s['rel']:<30} {dname}")
     print(f"\nShowing {len(selected)}/{len(skills)} skills (profile={profile}) | profiles: {', '.join(PROFILES)}")
     return 0
 
@@ -903,6 +901,18 @@ def check_repo(repo_root: Path = REPO_ROOT) -> list:
     else:
         readme_text = readme.read_text(encoding="utf-8")
 
+    group_readmes: dict[str, str] = {}
+    active_groups = sorted({s["group"] for s in skills})
+    for grp in active_groups:
+        grp_rm = repo_root / grp / "README.md"
+        if not grp_rm.is_file():
+            errors.append(f"missing category README: {grp}/README.md")
+            group_readmes[grp] = ""
+        else:
+            group_readmes[grp] = grp_rm.read_text(encoding="utf-8")
+            if readme_text and f"({grp}/README.md)" not in readme_text:
+                errors.append(f"README.md missing link to category doc ({grp}/README.md)")
+
     for s in skills:
         rel = s["rel"]
         fm = s["fm"]
@@ -929,11 +939,11 @@ def check_repo(repo_root: Path = REPO_ROOT) -> list:
                 )
         if s["has_scripts"] and not s["has_tests"]:
             errors.append(f"{rel} has scripts/ but no scripts/tests/test_*.py")
-        if readme_text:
-            if f"({rel})" not in readme_text:
-                errors.append(f"README.md missing table link for {rel}")
-            if f"## {rel}" not in readme_text:
-                errors.append(f"README.md missing detailed section '## {rel}'")
+        if readme_text and f"({rel})" not in readme_text:
+            errors.append(f"README.md missing table link for {rel}")
+        grp_text = group_readmes.get(s["group"], "")
+        if grp_text and f"## {rel}" not in grp_text:
+            errors.append(f"{s['group']}/README.md missing detailed section '## {rel}'")
 
     # Validate ALL markdown files across the repository (including root/docs/skills)
     for md_file in sorted(repo_root.rglob("*.md")):

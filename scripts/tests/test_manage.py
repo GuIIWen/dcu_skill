@@ -33,13 +33,17 @@ class ManageTests(unittest.TestCase):
 
     def test_profile_selection_and_unknown_skill_error(self):
         all_skills = manage.discover_skills(REPO_ROOT)
-        core = [s["name"] for s in manage.select_skills(all_skills, "core", [])]
-        domain = [s["name"] for s in manage.select_skills(all_skills, "domain", [])]
-        self.assertEqual(len(core), 7)
-        self.assertEqual(len(domain), 3)
-        self.assertIn("dcu-serve-deploy", core)
-        self.assertIn("sglang-pd-deploy", domain)
-        self.assertEqual(set(core) | set(domain), {s["name"] for s in all_skills})
+        infra = [s["name"] for s in manage.select_skills(all_skills, "infra", [])]
+        methodology = [s["name"] for s in manage.select_skills(all_skills, "methodology", [])]
+        benchmark = [s["name"] for s in manage.select_skills(all_skills, "benchmark", [])]
+        self.assertEqual(set(infra), {"node-setup", "dcu-serve-deploy", "sglang-pd-deploy"})
+        self.assertEqual(set(methodology), {
+            "precision-triage", "prefix-cache-probe", "experiment-manifest", "regression-evidence", "token-ledger"
+        })
+        self.assertEqual(set(benchmark), {"aider-benchmark", "swe-bench-run"})
+        # Three semantic tiers form an exact disjoint partition of all discovered skills
+        self.assertEqual(len(infra) + len(methodology) + len(benchmark), len(all_skills))
+        self.assertEqual(set(infra) | set(methodology) | set(benchmark), {s["name"] for s in all_skills})
         dcu = [s["name"] for s in manage.select_skills(all_skills, "dcu", [])]
         self.assertEqual(set(dcu), {"node-setup", "dcu-serve-deploy", "sglang-pd-deploy", "precision-triage"})
         ev = [s["name"] for s in manage.select_skills(all_skills, "eval", [])]
@@ -58,10 +62,12 @@ class ManageTests(unittest.TestCase):
             data = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(data["skill_count"], 10)
             by_name = {s["name"]: s for s in data["skills"]}
-            self.assertEqual(by_name["dcu-serve-deploy"]["tier"], "core")
+            self.assertEqual(by_name["dcu-serve-deploy"]["tier"], "infra")
             self.assertTrue(by_name["dcu-serve-deploy"]["digest"].startswith("sha256:"))
-            self.assertEqual(by_name["sglang-pd-deploy"]["tier"], "domain")
+            self.assertEqual(by_name["sglang-pd-deploy"]["tier"], "infra")
             self.assertEqual(by_name["sglang-pd-deploy"]["upstream_visibility"], "internal")
+            self.assertEqual(by_name["experiment-manifest"]["tier"], "methodology")
+            self.assertEqual(by_name["aider-benchmark"]["tier"], "benchmark")
             for s in data["skills"]:
                 self.assertEqual(s["license"], "LicenseRef-MITNC-1.0", f"unexpected license for {s['name']}")
 
@@ -105,6 +111,8 @@ class ManageTests(unittest.TestCase):
     def test_check_repo_passes_cleanly(self):
         errors = manage.check_repo(REPO_ROOT)
         self.assertEqual(errors, [], "repo check errors:\n" + "\n".join(errors))
+        for grp in ("deploy", "inference", "eval"):
+            self.assertTrue((REPO_ROOT / grp / "README.md").is_file(), f"missing {grp}/README.md")
 
     def test_registry_mutation_matrix_rejected(self):
         import copy
@@ -117,7 +125,7 @@ class ManageTests(unittest.TestCase):
         mutations = [
             ("bool_schema", lambda r: r.__setitem__("schema_version", True)),
             ("bad_tier", lambda r: r["skills"][0].__setitem__("tier", "unknown")),
-            ("tier_profile_mismatch", lambda r: r["skills"][0].__setitem__("tier", "domain")),
+            ("tier_profile_mismatch", lambda r: r["skills"][0].__setitem__("tier", "benchmark")),
             ("bad_upstream_vis", lambda r: r["skills"][0].__setitem__("upstream_visibility", "secret")),
             ("blank_license", lambda r: r["skills"][0].__setitem__("license", "   ")),
             ("non_str_owner", lambda r: r["skills"][0].__setitem__("owner", 123)),
@@ -257,15 +265,16 @@ class ManageTests(unittest.TestCase):
                 manage.install_skill(sk, Path(td) / "skills_gutted", clean_legacy=True, dry_run=True, repo_root=fake_repo)
 
     def test_list_profile_filter_and_all_skipped_suite_fails_by_default(self):
-        # 1. list --profile core shows only the 7 core skills and prints profile column
+        # 1. list --profile infra shows only the 3 infra skills (both deploy skills + node-setup) and prints profile column
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = manage.main(["list", "--profile", "core"])
+            rc = manage.main(["list", "--profile", "infra"])
         self.assertEqual(rc, 0)
         out = buf.getvalue()
-        self.assertIn("Showing 7/10 skills (profile=core)", out)
+        self.assertIn("Showing 3/10 skills (profile=infra)", out)
         self.assertIn("dcu-serve-deploy", out)
-        self.assertNotIn("sglang-pd-deploy", out)
+        self.assertIn("sglang-pd-deploy", out)
+        self.assertNotIn("aider-benchmark", out)
 
         # 2. All-skipped test suite MUST fail cmd_test unless --allow-all-skipped is set
         with tempfile.TemporaryDirectory() as td:
